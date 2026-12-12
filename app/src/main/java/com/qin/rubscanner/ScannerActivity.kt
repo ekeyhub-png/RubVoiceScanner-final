@@ -4,11 +4,17 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.Matrix
 import android.media.AudioManager
 import android.media.ToneGenerator
 import android.os.Build
 import android.os.Bundle
 import android.speech.tts.TextToSpeech
+import android.view.Gravity
+import android.widget.FrameLayout
+import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
@@ -26,30 +32,32 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     companion object {
         const val ACTION_STOP_SCANNER = "com.qin.rubscanner.STOP_SCANNER"
-        private const val CONFIDENCE_THRESHOLD = 0.82f
+        private const val CONFIDENCE_THRESHOLD = 0.62f
         private const val REQUIRED_STABLE_FRAMES = 3
-        private const val RECOGNITION_TIMEOUT_MS = 4500L
+        private const val CYCLE_TIMEOUT_MS = 5000L
+        private const val COOLDOWN_AFTER_SPEAK_MS = 2300L
     }
 
     private lateinit var previewView: PreviewView
+    private lateinit var statusText: TextView
     private lateinit var cameraExecutor: ExecutorService
     private lateinit var classifier: MoneyClassifier
     private var tts: TextToSpeech? = null
     private var camera: Camera? = null
 
     private var ttsReady = false
-    private var resultSpoken = false
+    private var isClosing = false
+    private var pauseAnalysisUntil = 0L
+
     private var lastCandidateLabel: String? = null
     private var stableFrameCount = 0
-    private var scanStartTime = 0L
+    private var lastSpokenLabel: String? = null
+    private var cycleStartTime = 0L
 
     private val stopReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == ACTION_STOP_SCANNER) {
-                if (!resultSpoken) {
-                    resultSpoken = true
-                    speak("Номинал не распознан")
-                }
+                isClosing = true
                 finishWithDelay()
             }
         }
@@ -57,8 +65,27 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        val root = FrameLayout(this)
         previewView = PreviewView(this)
-        setContentView(previewView)
+        statusText = TextView(this).apply {
+            setTextColor(Color.YELLOW)
+            setBackgroundColor(0x99000000.toInt())
+            textSize = 18f
+            setPadding(24, 16, 24, 16)
+            text = if (classifierIsLoaded()) "Сканирование..." else "ОШИБКА: модель .tflite не найдена!"
+        }
+
+        val params = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            gravity = Gravity.BOTTOM
+        }
+
+        root.addView(previewView)
+        root.addView(statusText, params)
+        setContentView(root)
 
         val filter = IntentFilter(ACTION_STOP_SCANNER)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -69,10 +96,13 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
         cameraExecutor = Executors.newSingleThreadExecutor()
         classifier = MoneyClassifier(this)
+        statusText.text = if (classifier.isReady()) "Наведите на купюру..." else "НЕТ МОДЕЛИ в assets!"
         tts = TextToSpeech(this, this)
 
         startCamera()
     }
+
+    private fun classifierIsLoaded(): Boolean = false
 
     override fun onInit(status: Int) {
         if (status == TextToSpeech.SUCCESS) {
@@ -116,7 +146,7 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 )
                 camera?.cameraControl?.enableTorch(true)
 
-                scanStartTime = System.currentTimeMillis()
+                cycleStartTime = System.currentTimeMillis()
                 playReadyBeep()
             } catch (_: Exception) {
                 speak("Ошибка камеры")
@@ -125,24 +155,43 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun processFrame(imageProxy: ImageProxy) {
-        if (resultSpoken) {
+        if (isClosing) {
             imageProxy.close()
             return
         }
 
-        val elapsed = System.currentTimeMillis() - scanStartTime
-        if (elapsed > RECOGNITION_TIMEOUT_MS) {
-            resultSpoken = true
-            runOnUiThread { speak("Номинал не распознан") }
+        val now = System.currentTimeMillis()
+        // Пауза на время озвучивания предыдущего результата, затем автоматический возврат к сканированию
+        if (now < pauseAnalysisUntil) {
             imageProxy.close()
             return
         }
 
-        val bitmap = imageProxy.toBitmap()
-        val prediction = classifier.classify(bitmap)
+        val rotation = imageProxy.imageInfo.rotationDegrees
+        val rawBitmap = imageProxy.toBitmap()
         imageProxy.close()
 
-        if (prediction != null && prediction.label != "background" && prediction.confidence >= CONFIDENCE_THRESHOLD) {
+        val bitmap = if (rotation != 0) rotateBitmap(rawBitmap, rotation) else rawBitmap
+        val prediction = classifier.classify(bitmap)
+
+        if (prediction == null) {
+            runOnUiThread { statusText.text = "Ошибка инференса модели" }
+            return
+        }
+
+        val confPercent = (prediction.confidence * 100).toInt()
+        runOnUiThread {
+            statusText.text = "${prediction.label}: $confPercent%"
+        }
+
+        // Если в кадре пустой фон — сбрасываем запоминание прошлой купюры, чтобы можно было снова её отсканировать
+        if (prediction.label == "background" && prediction.confidence >= 0.55f) {
+            lastSpokenLabel = null
+            stableFrameCount = 0
+        }
+
+        // Проверяем уверенное попадание в купюру
+        if (prediction.label != "background" && prediction.confidence >= CONFIDENCE_THRESHOLD) {
             if (prediction.label == lastCandidateLabel) {
                 stableFrameCount++
             } else {
@@ -150,14 +199,40 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 stableFrameCount = 1
             }
 
-            if (stableFrameCount >= REQUIRED_STABLE_FRAMES) {
-                resultSpoken = true
-                val spokenPhrase = formatRussianNominal(prediction.label)
-                runOnUiThread { speak(spokenPhrase) }
+            if (stableFrameCount >= REQUIRED_STABLE_FRAMES && prediction.label != lastSpokenLabel) {
+                val phrase = formatRussianNominal(prediction.label)
+                lastSpokenLabel = prediction.label
+                stableFrameCount = 0
+                cycleStartTime = now
+                pauseAnalysisUntil = now + COOLDOWN_AFTER_SPEAK_MS
+
+                runOnUiThread {
+                    statusText.text = "Озвучено: $phrase"
+                    speak(phrase)
+                }
+                return
             }
         } else {
             stableFrameCount = 0
         }
+
+        // Если прошло 5 секунд и купюра так и не распознана — сообщаем и сразу начинаем новый цикл ожидания
+        if (now - cycleStartTime > CYCLE_TIMEOUT_MS) {
+            cycleStartTime = now
+            pauseAnalysisUntil = now + COOLDOWN_AFTER_SPEAK_MS
+            lastCandidateLabel = null
+            stableFrameCount = 0
+
+            runOnUiThread {
+                statusText.text = "Номинал не распознан (жду следующую...)"
+                speak("Номинал не распознан")
+            }
+        }
+    }
+
+    private fun rotateBitmap(source: Bitmap, angle: Int): Bitmap {
+        val matrix = Matrix().apply { postRotate(angle.toFloat()) }
+        return Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, true)
     }
 
     private fun formatRussianNominal(label: String): String {
@@ -183,7 +258,7 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private fun finishWithDelay() {
         camera?.cameraControl?.enableTorch(false)
-        previewView.postDelayed({ finish() }, 1200)
+        previewView.postDelayed({ finish() }, 300)
     }
 
     override fun onDestroy() {
