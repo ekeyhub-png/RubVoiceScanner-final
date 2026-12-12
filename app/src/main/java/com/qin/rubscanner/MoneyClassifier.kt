@@ -32,6 +32,8 @@ class MoneyClassifier(context: Context) {
         }
     }
 
+    fun isReady(): Boolean = interpreter != null && labels.isNotEmpty()
+
     fun classify(bitmap: Bitmap): ClassificationResult? {
         val tflite = interpreter ?: return null
         if (labels.isEmpty()) return null
