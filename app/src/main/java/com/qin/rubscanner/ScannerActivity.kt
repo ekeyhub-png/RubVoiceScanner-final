@@ -37,16 +37,12 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     companion object {
         const val ACTION_STOP_SCANNER = "com.qin.rubscanner.STOP_SCANNER"
         private const val REQUIRED_STABLE_FRAMES = 2
-        private const val CYCLE_TIMEOUT_MS = 6000L
+        private const val CYCLE_TIMEOUT_MS = 7000L
         private const val COOLDOWN_AFTER_SPEAK_MS = 2300L
-
-        // Доля экрана, которую занимает рамка прицела (86% ширины и 34% высоты по центру)
-        private const val CROP_WIDTH_RATIO = 0.86f
-        private const val CROP_HEIGHT_RATIO = 0.34f
     }
 
     private lateinit var previewView: PreviewView
-    private lateinit var overlayView: ScanFrameOverlayView
+    private lateinit var boxesOverlay: DetectedBoxesOverlayView
     private lateinit var statusText: TextView
     private lateinit var cameraExecutor: ExecutorService
     private lateinit var classifier: MoneyClassifier
@@ -75,12 +71,14 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         super.onCreate(savedInstanceState)
 
         val root = FrameLayout(this)
-        previewView = PreviewView(this)
-        overlayView = ScanFrameOverlayView(this)
+        previewView = PreviewView(this).apply {
+            scaleType = PreviewView.ScaleType.FILL_CENTER
+        }
+        boxesOverlay = DetectedBoxesOverlayView(this)
 
         statusText = TextView(this).apply {
             setTextColor(Color.YELLOW)
-            setBackgroundColor(0xB3000000.toInt())
+            setBackgroundColor(0x99000000.toInt())
             textSize = 15f
             setPadding(24, 16, 24, 16)
             text = "Загрузка словаря..."
@@ -94,7 +92,7 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
 
         root.addView(previewView)
-        root.addView(overlayView)
+        root.addView(boxesOverlay)
         root.addView(statusText, params)
         setContentView(root)
 
@@ -108,7 +106,7 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         cameraExecutor = Executors.newSingleThreadExecutor()
         classifier = MoneyClassifier(this)
         statusText.text = if (classifier.isReady()) {
-            "Наведите текст купюры в зелёную рамку"
+            "Сканирую весь экран..."
         } else {
             "Ошибка: ${classifier.initError ?: "словарь не загружен"}"
         }
@@ -177,13 +175,11 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
             val rotation = imageProxy.imageInfo.rotationDegrees
             val rawBitmap = imageProxy.toBitmap()
-
             val rotated = if (rotation != 0) rotateBitmap(rawBitmap, rotation) else rawBitmap
-            val cropped = cropCenterRoi(rotated)
 
-            val prediction = classifier.classify(cropped)
+            // Сканируем весь кадр целиком без обрезки
+            val prediction = classifier.classify(rotated)
 
-            if (cropped !== rotated) cropped.recycle()
             if (rotated !== rawBitmap) rotated.recycle()
 
             if (prediction == null) {
@@ -196,10 +192,15 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             val previewText = if (prediction.rawText.isNotEmpty()) {
                 prediction.rawText.take(65)
             } else {
-                "(текст в рамке не виден)"
+                "(текст не виден)"
             }
 
             runOnUiThread {
+                boxesOverlay.updateBoxes(
+                    prediction.boxes,
+                    prediction.imageWidth,
+                    prediction.imageHeight
+                )
                 statusText.text = "Вижу: $previewText"
             }
 
@@ -224,11 +225,9 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     pauseAnalysisUntil = now + COOLDOWN_AFTER_SPEAK_MS
 
                     runOnUiThread {
-                        overlayView.setDetected(true)
                         statusText.text = "Озвучено: $phrase\n($previewText)"
                         speak(phrase)
                     }
-                    overlayView.postDelayed({ overlayView.setDetected(false) }, 1200)
                     return
                 }
             }
@@ -251,14 +250,6 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         } finally {
             imageProxy.close()
         }
-    }
-
-    private fun cropCenterRoi(source: Bitmap): Bitmap {
-        val cropW = (source.width * CROP_WIDTH_RATIO).toInt().coerceAtLeast(10)
-        val cropH = (source.height * CROP_HEIGHT_RATIO).toInt().coerceAtLeast(10)
-        val left = ((source.width - cropW) / 2).coerceAtLeast(0)
-        val top = ((source.height - cropH) / 2).coerceAtLeast(0)
-        return Bitmap.createBitmap(source, left, top, cropW, cropH)
     }
 
     private fun rotateBitmap(source: Bitmap, angle: Int): Bitmap {
@@ -302,45 +293,69 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         super.onDestroy()
     }
 
-    // Полупрозрачный слой с прицельной рамкой по центру экрана
-    private class ScanFrameOverlayView(context: Context) : View(context) {
-        private val dimPaint = Paint().apply {
-            color = 0x77000000
-            style = Paint.Style.FILL
-        }
-        private val borderPaint = Paint().apply {
+    // Прозрачный слой поверх всего экрана, который обводит рамками найденный текст и цифры
+    private class DetectedBoxesOverlayView(context: Context) : View(context) {
+        private var boxes: List<DetectedTextBox> = emptyList()
+        private var imgW = 1
+        private var imgH = 1
+
+        private val keywordBoxPaint = Paint().apply {
             color = Color.GREEN
             style = Paint.Style.STROKE
-            strokeWidth = 6f
+            strokeWidth = 5f
             isAntiAlias = true
         }
-        private val rect = RectF()
+        private val regularBoxPaint = Paint().apply {
+            color = Color.YELLOW
+            style = Paint.Style.STROKE
+            strokeWidth = 3f
+            isAntiAlias = true
+        }
+        private val textBgPaint = Paint().apply {
+            color = 0xAA000000.toInt()
+            style = Paint.Style.FILL
+        }
+        private val labelPaint = Paint().apply {
+            color = Color.WHITE
+            textSize = 26f
+            isAntiAlias = true
+        }
+        private val drawRect = RectF()
 
-        fun setDetected(detected: Boolean) {
-            borderPaint.color = if (detected) Color.CYAN else Color.GREEN
+        fun updateBoxes(newBoxes: List<DetectedTextBox>, imageWidth: Int, imageHeight: Int) {
+            boxes = newBoxes
+            imgW = imageWidth.coerceAtLeast(1)
+            imgH = imageHeight.coerceAtLeast(1)
             invalidate()
         }
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
-            val w = width.toFloat()
-            val h = height.toFloat()
-            val boxW = w * CROP_WIDTH_RATIO
-            val boxH = h * CROP_HEIGHT_RATIO
-            val left = (w - boxW) / 2f
-            val top = (h - boxH) / 2f
-            val right = left + boxW
-            val bottom = top + boxH
+            if (boxes.isEmpty()) return
 
-            // Затемнение вокруг рамки
-            canvas.drawRect(0f, 0f, w, top, dimPaint)
-            canvas.drawRect(0f, bottom, w, h, dimPaint)
-            canvas.drawRect(0f, top, left, bottom, dimPaint)
-            canvas.drawRect(right, top, w, bottom, dimPaint)
+            val viewW = width.toFloat()
+            val viewH = height.toFloat()
 
-            // Сама рамка прицела
-            rect.set(left, top, right, bottom)
-            canvas.drawRoundRect(rect, 18f, 18f, borderPaint)
+            // Сопоставляем координаты с режимом FILL_CENTER превью камеры
+            val scale = maxOf(viewW / imgW, viewH / imgH)
+            val offsetX = (viewW - imgW * scale) / 2f
+            val offsetY = (viewH - imgH * scale) / 2f
+
+            for (box in boxes) {
+                drawRect.set(
+                    box.rect.left * scale + offsetX,
+                    box.rect.top * scale + offsetY,
+                    box.rect.right * scale + offsetX,
+                    box.rect.bottom * scale + offsetY
+                )
+                val paint = if (box.isMatchedKeyword) keywordBoxPaint else regularBoxPaint
+                canvas.drawRect(drawRect, paint)
+
+                val textW = labelPaint.measureText(box.text)
+                val tagTop = (drawRect.top - 30f).coerceAtLeast(0f)
+                canvas.drawRect(drawRect.left, tagTop, drawRect.left + textW + 10f, tagTop + 30f, textBgPaint)
+                canvas.drawText(box.text, drawRect.left + 5f, tagTop + 23f, labelPaint)
+            }
         }
     }
 }
