@@ -71,9 +71,9 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         statusText = TextView(this).apply {
             setTextColor(Color.YELLOW)
             setBackgroundColor(0x99000000.toInt())
-            textSize = 18f
+            textSize = 16f
             setPadding(24, 16, 24, 16)
-            text = if (classifierIsLoaded()) "Сканирование..." else "ОШИБКА: модель .tflite не найдена!"
+            text = "Загрузка модели..."
         }
 
         val params = FrameLayout.LayoutParams(
@@ -96,13 +96,15 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
         cameraExecutor = Executors.newSingleThreadExecutor()
         classifier = MoneyClassifier(this)
-        statusText.text = if (classifier.isReady()) "Наведите на купюру..." else "НЕТ МОДЕЛИ в assets!"
+        statusText.text = if (classifier.isReady()) {
+            "Наведите на купюру..."
+        } else {
+            "Ошибка: ${classifier.initError ?: "модель не загружена"}"
+        }
         tts = TextToSpeech(this, this)
 
         startCamera()
     }
-
-    private fun classifierIsLoaded(): Boolean = false
 
     override fun onInit(status: Int) {
         if (status == TextToSpeech.SUCCESS) {
@@ -161,7 +163,6 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
 
         val now = System.currentTimeMillis()
-        // Пауза на время озвучивания предыдущего результата, затем автоматический возврат к сканированию
         if (now < pauseAnalysisUntil) {
             imageProxy.close()
             return
@@ -175,7 +176,9 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         val prediction = classifier.classify(bitmap)
 
         if (prediction == null) {
-            runOnUiThread { statusText.text = "Ошибка инференса модели" }
+            runOnUiThread {
+                statusText.text = classifier.initError ?: "Ошибка инференса модели"
+            }
             return
         }
 
@@ -184,13 +187,11 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             statusText.text = "${prediction.label}: $confPercent%"
         }
 
-        // Если в кадре пустой фон — сбрасываем запоминание прошлой купюры, чтобы можно было снова её отсканировать
         if (prediction.label == "background" && prediction.confidence >= 0.55f) {
             lastSpokenLabel = null
             stableFrameCount = 0
         }
 
-        // Проверяем уверенное попадание в купюру
         if (prediction.label != "background" && prediction.confidence >= CONFIDENCE_THRESHOLD) {
             if (prediction.label == lastCandidateLabel) {
                 stableFrameCount++
@@ -216,7 +217,6 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             stableFrameCount = 0
         }
 
-        // Если прошло 5 секунд и купюра так и не распознана — сообщаем и сразу начинаем новый цикл ожидания
         if (now - cycleStartTime > CYCLE_TIMEOUT_MS) {
             cycleStartTime = now
             pauseAnalysisUntil = now + COOLDOWN_AFTER_SPEAK_MS
