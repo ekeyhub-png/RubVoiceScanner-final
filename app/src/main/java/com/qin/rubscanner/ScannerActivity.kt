@@ -110,6 +110,7 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         if (status == TextToSpeech.SUCCESS) {
             tts?.language = Locale("ru", "RU")
             ttsReady = true
+            speak("Наведите на купюру")
         }
     }
 
