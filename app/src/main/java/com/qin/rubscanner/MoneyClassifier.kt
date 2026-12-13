@@ -81,20 +81,19 @@ class MoneyClassifier(context: Context) {
         val api = tessApi ?: return null
 
         return try {
-            // Рабочий размер кадра ~1024px по длинной стороне
             val workBitmap = downscaleBitmap(bitmap, 1024)
             val w = workBitmap.width
             val h = workBitmap.height
 
-            // 1. «Отщёлкиваем» до 3 самых контрастных прямоугольных зон-кандидатов (где крупные цифры/надписи)
-            val candidateRegions = findHighContrastRegions(workBitmap, maxRegions = 3)
+            // 1. Ищем до 2 самых контрастных областей купюры (синяя рамка)
+            val candidateRegions = findHighContrastRegions(workBitmap, maxRegions = 2)
             val primaryTargetRect = candidateRegions.firstOrNull()?.let { RectF(it) }
 
-            val allLargeBoxes = mutableListOf<DetectedTextBox>()
-            val allLargeTokens = mutableListOf<String>()
+            val allBoxes = mutableListOf<DetectedTextBox>()
+            val allTokens = mutableListOf<String>()
 
-            // Углы для вращения вырезанных кусков: прямые (0, 180, 90, 270) и диагональные (-35, +35, 145, -145)
-            val angles = floatArrayOf(0f, 180f, 90f, 270f, -35f, 35f, 145f, -145f)
+            // Проверяем прямые углы (0, 90, 270, 180) и диагональные (-35, +35)
+            val angles = floatArrayOf(0f, 90f, 270f, 180f, -35f, 35f)
 
             for (region in candidateRegions) {
                 val rawCrop = Bitmap.createBitmap(
@@ -105,66 +104,71 @@ class MoneyClassifier(context: Context) {
                     region.height().coerceAtLeast(16)
                 )
 
-                // Сглаживаем контурную штриховку (актуально для 10 и 500 руб.) и усиливаем контраст
-                val smoothedCrop = smoothAndEnhanceContourFont(rawCrop)
+                // Готовим два варианта вырезанного куска:
+                // 1) Чёткий контрастный (для обычного шрифта и цифр 100, 200, 1000, 2000, 5000)
+                val crispCrop = enhanceContrastOnly(rawCrop)
+                // 2) Сглаженный контрастный (для контурных/штрихованных цифр 10 и 500)
+                val smoothCrop = smoothAndEnhanceContourFont(rawCrop)
                 rawCrop.recycle()
 
-                for (angle in angles) {
-                    val rotatedCrop = if (angle == 0f) {
-                        smoothedCrop
-                    } else {
-                        rotateBitmapKeepBounds(smoothedCrop, angle)
-                    }
+                val variants = listOf(crispCrop, smoothCrop)
 
-                    val foundInAngle = readLargeTextFromCrop(
-                        api = api,
-                        crop = rotatedCrop,
-                        angle = angle,
-                        origCropW = smoothedCrop.width.toFloat(),
-                        origCropH = smoothedCrop.height.toFloat(),
-                        offsetX = region.left.toFloat(),
-                        offsetY = region.top.toFloat(),
-                        outBoxes = allLargeBoxes,
-                        outTokens = allLargeTokens
-                    )
+                for (variant in variants) {
+                    for (angle in angles) {
+                        val rotatedCrop = if (angle == 0f) {
+                            variant
+                        } else {
+                            rotateBitmapKeepBounds(variant, angle)
+                        }
 
-                    if (rotatedCrop !== smoothedCrop) {
-                        rotatedCrop.recycle()
-                    }
-
-                    // Проверяем, собралась ли уже однозначная комбинация номинала
-                    val currentCombined = allLargeTokens.distinct().joinToString(" ")
-                    val earlyMatch = matchBanknoteLargeOnly(currentCombined)
-                    if (earlyMatch != null) {
-                        smoothedCrop.recycle()
-                        if (workBitmap !== bitmap) workBitmap.recycle()
-                        return ClassificationResult(
-                            label = earlyMatch,
-                            confidence = 0.97f,
-                            rawText = currentCombined,
-                            banknoteRect = RectF(region),
-                            boxes = allLargeBoxes,
-                            imageWidth = w,
-                            imageHeight = h
+                        readTextFromCrop(
+                            api = api,
+                            crop = rotatedCrop,
+                            angle = angle,
+                            origCropW = variant.width.toFloat(),
+                            origCropH = variant.height.toFloat(),
+                            offsetX = region.left.toFloat(),
+                            offsetY = region.top.toFloat(),
+                            outBoxes = allBoxes,
+                            outTokens = allTokens
                         )
-                    }
 
-                    // Если на этом угле уже нашлось крупное слово/цифра, не крутим этот же кусок по всем 8 углам
-                    if (foundInAngle) break
+                        if (rotatedCrop !== variant) {
+                            rotatedCrop.recycle()
+                        }
+
+                        val currentCombined = allTokens.distinct().joinToString(" ")
+                        val earlyMatch = matchBanknoteFromCrop(currentCombined)
+                        if (earlyMatch != null) {
+                            crispCrop.recycle()
+                            smoothCrop.recycle()
+                            if (workBitmap !== bitmap) workBitmap.recycle()
+                            return ClassificationResult(
+                                label = earlyMatch,
+                                confidence = 0.97f,
+                                rawText = currentCombined,
+                                banknoteRect = RectF(region),
+                                boxes = allBoxes,
+                                imageWidth = w,
+                                imageHeight = h
+                            )
+                        }
+                    }
                 }
 
-                smoothedCrop.recycle()
+                crispCrop.recycle()
+                smoothCrop.recycle()
             }
 
             if (workBitmap !== bitmap) workBitmap.recycle()
 
-            val combinedText = allLargeTokens.distinct().joinToString(" ")
-            val finalLabel = matchBanknoteLargeOnly(combinedText)
+            val combinedText = allTokens.distinct().joinToString(" ")
+            val finalLabel = matchBanknoteFromCrop(combinedText)
 
             if (finalLabel != null) {
-                ClassificationResult(finalLabel, 0.96f, combinedText, primaryTargetRect, allLargeBoxes, w, h)
+                ClassificationResult(finalLabel, 0.96f, combinedText, primaryTargetRect, allBoxes, w, h)
             } else {
-                ClassificationResult("background", 0.1f, combinedText, primaryTargetRect, allLargeBoxes, w, h)
+                ClassificationResult("background", 0.1f, combinedText, primaryTargetRect, allBoxes, w, h)
             }
         } catch (e: Throwable) {
             initError = "OCR error: ${e.message}"
@@ -172,10 +176,6 @@ class MoneyClassifier(context: Context) {
         }
     }
 
-    /**
-     * Поиск локальных зон с высокой плотностью крупного контраста («отщёлкивание» нужных кусков купюры).
-     * Игнорирует однотонный фон, руку и мелкий шум.
-     */
     private fun findHighContrastRegions(bmp: Bitmap, maxRegions: Int): List<Rect> {
         val w = bmp.width
         val h = bmp.height
@@ -201,7 +201,6 @@ class MoneyClassifier(context: Context) {
                 var strongEdges = 0f
                 var samples = 0
 
-                // Шаг 4px: ловим именно толстые линии крупных цифр и букв, пропуская тонкий микротекст
                 for (y in startY until endY step 4) {
                     for (x in startX until endX step 4) {
                         val p = bmp.getPixel(x, y)
@@ -213,14 +212,13 @@ class MoneyClassifier(context: Context) {
                         val lD = (Color.red(pD) * 3 + Color.green(pD) * 6 + Color.blue(pD)) / 10
 
                         val diff = abs(l - lR) + abs(l - lD)
-                        if (diff > 38) {
+                        if (diff > 35) {
                             strongEdges += diff
                         }
                         samples++
                     }
                 }
 
-                // Лёгкий приоритет центральной зоне кадра, где обычно держат купюру
                 val centerWeight = if (c in 1..6 && r in 1..4) 1.25f else 0.9f
                 val score = if (samples > 0) (strongEdges / samples) * centerWeight else 0f
                 cells.add(ScoredCell(c, r, score))
@@ -232,16 +230,14 @@ class MoneyClassifier(context: Context) {
 
         for (topCell in sorted) {
             if (regions.size >= maxRegions) break
-            if (topCell.score < 6f) break
+            if (topCell.score < 5f) break
 
-            // Расширяем выбранную ячейку на 1 ячейку во все стороны, чтобы слово или число влезло целиком
             val left = max(0, (topCell.col - 1) * cellW)
             val top = max(0, (topCell.row - 1) * cellH)
             val right = min(w, (topCell.col + 2) * cellW)
             val bottom = min(h, (topCell.row + 2) * cellH)
             val candidate = Rect(left, top, right, bottom)
 
-            // Не дублируем сильно перекрывающиеся области
             val overlaps = regions.any { existing ->
                 val interLeft = max(existing.left, candidate.left)
                 val interTop = max(existing.top, candidate.top)
@@ -252,7 +248,7 @@ class MoneyClassifier(context: Context) {
                 } else {
                     val interArea = (interRight - interLeft) * (interBottom - interTop)
                     val candArea = candidate.width() * candidate.height()
-                    interArea > candArea * 0.55f
+                    interArea > candArea * 0.50f
                 }
             }
 
@@ -264,23 +260,12 @@ class MoneyClassifier(context: Context) {
         return if (regions.isEmpty()) listOf(Rect(0, 0, w, h)) else regions
     }
 
-    /**
-     * Сглаживает контурный/штрихованный шрифт (на 10 и 500 руб.) и усиливает контраст,
-     * чтобы Tesseract воспринимал цифры как цельные символы.
-     */
-    private fun smoothAndEnhanceContourFont(src: Bitmap): Bitmap {
-        // Лёгкое двукратное ресемплирование работает как быстрый фильтр сглаживания контуров
-        val halfW = (src.width * 0.65f).toInt().coerceAtLeast(12)
-        val halfH = (src.height * 0.65f).toInt().coerceAtLeast(12)
-        val down = Bitmap.createScaledBitmap(src, halfW, halfH, true)
-        val smoothed = Bitmap.createScaledBitmap(down, src.width, src.height, true)
-        if (down !== src) down.recycle()
-
-        val out = Bitmap.createBitmap(smoothed.width, smoothed.height, Bitmap.Config.ARGB_8888)
+    private fun enhanceContrastOnly(src: Bitmap): Bitmap {
+        val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(out)
         val paint = Paint()
 
-        val contrast = 1.55f
+        val contrast = 1.45f
         val translate = (-0.5f * contrast + 0.5f) * 255f
         val cm = ColorMatrix(
             floatArrayOf(
@@ -291,12 +276,23 @@ class MoneyClassifier(context: Context) {
             )
         )
         paint.colorFilter = ColorMatrixColorFilter(cm)
-        canvas.drawBitmap(smoothed, 0f, 0f, paint)
-        smoothed.recycle()
+        canvas.drawBitmap(src, 0f, 0f, paint)
         return out
     }
 
-    private fun readLargeTextFromCrop(
+    private fun smoothAndEnhanceContourFont(src: Bitmap): Bitmap {
+        val halfW = (src.width * 0.65f).toInt().coerceAtLeast(12)
+        val halfH = (src.height * 0.65f).toInt().coerceAtLeast(12)
+        val down = Bitmap.createScaledBitmap(src, halfW, halfH, true)
+        val smoothed = Bitmap.createScaledBitmap(down, src.width, src.height, true)
+        if (down !== src) down.recycle()
+
+        val result = enhanceContrastOnly(smoothed)
+        smoothed.recycle()
+        return result
+    }
+
+    private fun readTextFromCrop(
         api: TessBaseAPI,
         crop: Bitmap,
         angle: Float,
@@ -306,15 +302,13 @@ class MoneyClassifier(context: Context) {
         offsetY: Float,
         outBoxes: MutableList<DetectedTextBox>,
         outTokens: MutableList<String>
-    ): Boolean {
+    ) {
         api.setImage(crop)
-        var foundSignificant = false
 
-        // Минимальная высота крупного шрифта (откалибровано по твоим фото с 20-25 см при кадре 1024px):
-        // серийные номера (15-26px) отсекаются, крупные надписи и цифры (34px+) проходят
-        val minLargeHeightPx = 34f
+        // Внутри синей рамки показываем и читаем все слова высотой от 15px (убираем только мелкий шум)
+        val minBoxHeightPx = 15f
 
-        val iterator = api.resultIterator ?: return false
+        val iterator = api.resultIterator ?: return
         iterator.begin()
         do {
             val word = iterator.getUTF8Text(TessBaseAPI.PageIteratorLevel.RIL_WORD)
@@ -324,7 +318,7 @@ class MoneyClassifier(context: Context) {
                 ?.trim() ?: ""
 
             val rect = iterator.getBoundingRect(TessBaseAPI.PageIteratorLevel.RIL_WORD)
-            if (word.length >= 2 && rect != null && rect.height() >= minLargeHeightPx) {
+            if (word.length >= 2 && rect != null && rect.height() >= minBoxHeightPx) {
                 val unrotated = mapRectBackFromArbitraryAngle(
                     r = RectF(rect),
                     angleDeg = angle,
@@ -340,24 +334,17 @@ class MoneyClassifier(context: Context) {
                     unrotated.bottom + offsetY
                 )
 
-                val isKeyword = isBanknoteToken(word)
-                if (isKeyword) {
-                    foundSignificant = true
-                }
-
                 outTokens.add(word)
                 outBoxes.add(
                     DetectedTextBox(
                         rect = fullFrameRect,
                         text = word,
-                        isMatchedKeyword = isKeyword
+                        isMatchedKeyword = isBanknoteToken(word)
                     )
                 )
             }
         } while (iterator.next(TessBaseAPI.PageIteratorLevel.RIL_WORD))
         iterator.delete()
-
-        return foundSignificant
     }
 
     private fun rotateBitmapKeepBounds(src: Bitmap, angleDeg: Float): Bitmap {
@@ -430,7 +417,7 @@ class MoneyClassifier(context: Context) {
         return keywords.any { word.contains(it) }
     }
 
-    private fun matchBanknoteLargeOnly(text: String): String? {
+    private fun matchBanknoteFromCrop(text: String): String? {
         if (text.length < 2) return null
 
         val antiBanknoteWords = listOf(
@@ -488,17 +475,14 @@ class MoneyClassifier(context: Context) {
             else -> null
         }
 
-        // 1. Крупное слово номинала + крупная цифра совпали
         if (wordLabel != null && digitLabel != null && wordLabel == digitLabel) {
             return wordLabel
         }
 
-        // 2. Уникальное крупное слово номинала прописью («ПЯТЬСОТ», «ДВЕ ТЫСЯЧИ», «ДЕСЯТЬ», «СТО» и т.д.)
         if (wordLabel != null && wordLabel != "banknote_5") {
             return wordLabel
         }
 
-        // 3. Крупная цифра номинала + маркер купюры («РУБЛЕЙ», «БАНКА», «РОССИИ», «БИЛЕТ»)
         if (digitLabel != null && hasBankMarker) {
             return digitLabel
         }
