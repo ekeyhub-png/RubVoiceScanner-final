@@ -13,10 +13,6 @@ android {
         targetSdk = 33
         versionCode = 1
         versionName = "1.0"
-
-        ndk {
-            abiFilters += listOf("arm64-v8a")
-        }
     }
 
     buildTypes {
@@ -35,7 +31,7 @@ android {
     }
 
     androidResources {
-        noCompress += "traineddata"
+        noCompress += "tflite"
     }
 }
 
@@ -51,5 +47,6 @@ dependencies {
     implementation("androidx.camera:camera-lifecycle:$cameraxVersion")
     implementation("androidx.camera:camera-view:$cameraxVersion")
 
-    implementation("cz.adaptech.tesseract4android:tesseract4android:4.7.0")
+    implementation("com.google.ai.edge.litert:litert:1.4.0")
+    implementation("com.google.ai.edge.litert:litert-support:1.4.0")
 }

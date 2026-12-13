@@ -14,16 +14,16 @@ import android.view.accessibility.AccessibilityEvent
 class KeyAccessibilityService : AccessibilityService() {
 
     private val handler = Handler(Looper.getMainLooper())
-    private var isTriggerKeyDown = false
-    private var ignoreNextRelease = false
+    private var isKeyDown = false
+    private var isScannerActive = false
     private var wasMediaPlaying = false
 
     private lateinit var audioManager: AudioManager
     private var focusRequest: AudioFocusRequest? = null
 
     companion object {
-        // Удержание 3 секунды для запуска камеры
-        private const val HOLD_DURATION_MS = 3000L
+        // 1.2 секунды — срабатывает раньше, чем системный перехват Qin F22 Pro
+        private const val HOLD_DURATION_MS = 1200L
         var instance: KeyAccessibilityService? = null
     }
 
@@ -34,8 +34,7 @@ class KeyAccessibilityService : AccessibilityService() {
     }
 
     private val triggerScannerRunnable = Runnable {
-        if (isTriggerKeyDown && !ScannerActivity.isScannerOpen) {
-            ignoreNextRelease = true
+        if (isKeyDown && !isScannerActive) {
             activateScanner()
         }
     }
@@ -46,47 +45,34 @@ class KeyAccessibilityService : AccessibilityService() {
                 code == KeyEvent.KEYCODE_ENTER ||
                 code == KeyEvent.KEYCODE_NUMPAD_ENTER
 
-        // 1. Если сканер УЖЕ открыт — закрываем его по нажатию ЛЮБОЙ кнопки
-        if (ScannerActivity.isScannerOpen) {
-            // Игнорируем отпускание той самой кнопки, которой только что запустили сканер
-            if (isTriggerKey && ignoreNextRelease) {
-                if (event.action == KeyEvent.ACTION_UP) {
-                    ignoreNextRelease = false
-                    isTriggerKeyDown = false
-                }
-                return true
-            }
-
-            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
-                deactivateScanner()
-                return true
-            }
-            return true
-        }
-
-        // 2. Если сканер закрыт — ждём удержания центральной кнопки 3 секунды
         if (!isTriggerKey) {
             return super.onKeyEvent(event)
         }
 
         when (event.action) {
             KeyEvent.ACTION_DOWN -> {
-                if (!isTriggerKeyDown) {
-                    isTriggerKeyDown = true
+                if (!isKeyDown) {
+                    isKeyDown = true
                     handler.postDelayed(triggerScannerRunnable, HOLD_DURATION_MS)
                 }
+                if (isScannerActive) return true
             }
 
             KeyEvent.ACTION_UP -> {
                 handler.removeCallbacks(triggerScannerRunnable)
-                isTriggerKeyDown = false
-                ignoreNextRelease = false
+                isKeyDown = false
+
+                if (isScannerActive) {
+                    deactivateScanner()
+                    return true
+                }
             }
         }
         return super.onKeyEvent(event)
     }
 
     private fun activateScanner() {
+        isScannerActive = true
         pauseBackgroundMedia()
 
         val intent = Intent(this, ScannerActivity::class.java).apply {
@@ -100,17 +86,9 @@ class KeyAccessibilityService : AccessibilityService() {
     }
 
     private fun deactivateScanner() {
-        handler.removeCallbacks(triggerScannerRunnable)
-        isTriggerKeyDown = false
-        ignoreNextRelease = false
-
-        sendBroadcast(
-            Intent(ScannerActivity.ACTION_STOP_SCANNER).setPackage(packageName)
-        )
-        // Даём 1.4 секунды озвучке «Приложение закрыто» и возвращаем фоновый звук
-        handler.postDelayed({
-            resumeBackgroundMedia()
-        }, 1450L)
+        isScannerActive = false
+        sendBroadcast(Intent(ScannerActivity.ACTION_STOP_SCANNER))
+        resumeBackgroundMedia()
     }
 
     private fun pauseBackgroundMedia() {

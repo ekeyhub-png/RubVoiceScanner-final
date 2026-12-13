@@ -5,21 +5,14 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Bitmap
-import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
-import android.graphics.Paint
-import android.graphics.RectF
 import android.media.AudioManager
 import android.media.ToneGenerator
 import android.os.Build
 import android.os.Bundle
 import android.speech.tts.TextToSpeech
-import android.speech.tts.UtteranceProgressListener
-import android.util.Size
 import android.view.Gravity
-import android.view.KeyEvent
-import android.view.View
 import android.widget.FrameLayout
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
@@ -39,19 +32,13 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     companion object {
         const val ACTION_STOP_SCANNER = "com.qin.rubscanner.STOP_SCANNER"
-        private const val REQUIRED_STABLE_FRAMES = 1
-        private const val CYCLE_TIMEOUT_MS = 7000L
+        private const val CONFIDENCE_THRESHOLD = 0.62f
+        private const val REQUIRED_STABLE_FRAMES = 3
+        private const val CYCLE_TIMEOUT_MS = 5000L
         private const val COOLDOWN_AFTER_SPEAK_MS = 2300L
-        private const val START_GRACE_MS = 800L
-        private const val UTTERANCE_CLOSE = "CLOSE_UTTERANCE"
-
-        @Volatile
-        var isScannerOpen: Boolean = false
-            private set
     }
 
     private lateinit var previewView: PreviewView
-    private lateinit var boxesOverlay: DetectedBoxesOverlayView
     private lateinit var statusText: TextView
     private lateinit var cameraExecutor: ExecutorService
     private lateinit var classifier: MoneyClassifier
@@ -60,7 +47,6 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private var ttsReady = false
     private var isClosing = false
-    private var openedAtMs = 0L
     private var pauseAnalysisUntil = 0L
 
     private var lastCandidateLabel: String? = null
@@ -71,28 +57,23 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private val stopReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == ACTION_STOP_SCANNER) {
-                closeScannerWithVoice()
+                isClosing = true
+                finishWithDelay()
             }
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        isScannerOpen = true
-        openedAtMs = System.currentTimeMillis()
 
         val root = FrameLayout(this)
-        previewView = PreviewView(this).apply {
-            scaleType = PreviewView.ScaleType.FILL_CENTER
-        }
-        boxesOverlay = DetectedBoxesOverlayView(this)
-
+        previewView = PreviewView(this)
         statusText = TextView(this).apply {
             setTextColor(Color.YELLOW)
             setBackgroundColor(0x99000000.toInt())
-            textSize = 15f
+            textSize = 16f
             setPadding(24, 16, 24, 16)
-            text = "Загрузка словаря..."
+            text = "Загрузка модели..."
         }
 
         val params = FrameLayout.LayoutParams(
@@ -103,7 +84,6 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
 
         root.addView(previewView)
-        root.addView(boxesOverlay)
         root.addView(statusText, params)
         setContentView(root)
 
@@ -117,9 +97,9 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         cameraExecutor = Executors.newSingleThreadExecutor()
         classifier = MoneyClassifier(this)
         statusText.text = if (classifier.isReady()) {
-            "Поместите купюру в кадр..."
+            "Наведите на купюру..."
         } else {
-            "Ошибка: ${classifier.initError ?: "словарь не загружен"}"
+            "Ошибка модели: ${classifier.initError ?: "не загружена"}"
         }
         tts = TextToSpeech(this, this)
 
@@ -129,52 +109,8 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     override fun onInit(status: Int) {
         if (status == TextToSpeech.SUCCESS) {
             tts?.language = Locale("ru", "RU")
-            tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                override fun onStart(utteranceId: String?) {}
-                override fun onDone(utteranceId: String?) {
-                    if (utteranceId == UTTERANCE_CLOSE) {
-                        runOnUiThread { finish() }
-                    }
-                }
-                @Deprecated("Deprecated in Java")
-                override fun onError(utteranceId: String?) {
-                    if (utteranceId == UTTERANCE_CLOSE) {
-                        runOnUiThread { finish() }
-                    }
-                }
-            })
             ttsReady = true
-            if (!isClosing) {
-                speak("Наведите на купюру")
-            }
-        }
-    }
-
-    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
-            if (System.currentTimeMillis() - openedAtMs > START_GRACE_MS) {
-                closeScannerWithVoice()
-                return true
-            }
-        }
-        return super.dispatchKeyEvent(event)
-    }
-
-    private fun closeScannerWithVoice() {
-        if (isClosing) return
-        isClosing = true
-        isScannerOpen = false
-        camera?.cameraControl?.enableTorch(false)
-
-        runOnUiThread {
-            statusText.text = "Приложение закрыто"
-            if (ttsReady && tts != null) {
-                tts?.speak("Приложение закрыто", TextToSpeech.QUEUE_FLUSH, null, UTTERANCE_CLOSE)
-                // Страховочный таймер на случай, если движок речи не вызовет onDone
-                previewView.postDelayed({ if (!isFinishing) finish() }, 1600)
-            } else {
-                finish()
-            }
+            speak("Наведите на купюру")
         }
     }
 
@@ -185,7 +121,6 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         } catch (_: Exception) {}
     }
 
-    @Suppress("DEPRECATION")
     private fun startCamera() {
         val cameraProviderFuture = ProcessCameraProvider.getInstance(this)
         cameraProviderFuture.addListener({
@@ -196,7 +131,6 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 }
 
                 val imageAnalyzer = ImageAnalysis.Builder()
-                    .setTargetResolution(Size(1600, 1200))
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                     .build()
                     .also {
@@ -212,17 +146,7 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     preview,
                     imageAnalyzer
                 )
-
-                camera?.let { cam ->
-                    cam.cameraControl.enableTorch(true)
-
-                    val exposureState = cam.cameraInfo.exposureState
-                    if (exposureState.isExposureCompensationSupported) {
-                        val range = exposureState.exposureCompensationRange
-                        val targetExposure = (-2).coerceIn(range.lower, range.upper)
-                        cam.cameraControl.setExposureCompensationIndex(targetExposure)
-                    }
-                }
+                camera?.cameraControl?.enableTorch(true)
 
                 cycleStartTime = System.currentTimeMillis()
                 playReadyBeep()
@@ -242,38 +166,28 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
             val rotation = imageProxy.imageInfo.rotationDegrees
             val rawBitmap = imageProxy.toBitmap()
-            val rotated = if (rotation != 0) rotateBitmap(rawBitmap, rotation) else rawBitmap
 
-            val prediction = classifier.classify(rotated)
+            val bitmap = if (rotation != 0) rotateBitmap(rawBitmap, rotation) else rawBitmap
+            val prediction = classifier.classify(bitmap)
 
-            if (rotated !== rawBitmap) rotated.recycle()
-
-            if (prediction == null || isClosing) return
-
-            val previewText = if (prediction.rawText.isNotEmpty()) {
-                prediction.rawText.take(65)
-            } else {
-                "(крупные цифры не видны)"
+            if (prediction == null) {
+                runOnUiThread {
+                    statusText.text = classifier.initError ?: "Ошибка инференса модели"
+                }
+                return
             }
 
+            val confPercent = (prediction.confidence * 100).toInt()
             runOnUiThread {
-                if (!isClosing) {
-                    boxesOverlay.updateBoxes(
-                        prediction.banknoteRect,
-                        prediction.boxes,
-                        prediction.imageWidth,
-                        prediction.imageHeight
-                    )
-                    statusText.text = "Крупно: $previewText"
-                }
+                statusText.text = "${prediction.label}: $confPercent%"
             }
 
-            if (prediction.label == "background") {
-                if (prediction.rawText.isEmpty()) {
-                    lastSpokenLabel = null
-                }
+            if (prediction.label == "background" && prediction.confidence >= 0.55f) {
+                lastSpokenLabel = null
                 stableFrameCount = 0
-            } else {
+            }
+
+            if (prediction.label != "background" && prediction.confidence >= CONFIDENCE_THRESHOLD) {
                 if (prediction.label == lastCandidateLabel) {
                     stableFrameCount++
                 } else {
@@ -289,13 +203,13 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     pauseAnalysisUntil = now + COOLDOWN_AFTER_SPEAK_MS
 
                     runOnUiThread {
-                        if (!isClosing) {
-                            statusText.text = "Озвучено: $phrase\n($previewText)"
-                            speak(phrase)
-                        }
+                        statusText.text = "Озвучено: $phrase"
+                        speak(phrase)
                     }
                     return
                 }
+            } else {
+                stableFrameCount = 0
             }
 
             if (now - cycleStartTime > CYCLE_TIMEOUT_MS) {
@@ -305,17 +219,13 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 stableFrameCount = 0
 
                 runOnUiThread {
-                    if (!isClosing) {
-                        statusText.text = "Номинал не распознан\nКрупно: $previewText"
-                        speak("Номинал не распознан")
-                    }
+                    statusText.text = "Номинал не распознан (жду следующую...)"
+                    speak("Номинал не распознан")
                 }
             }
         } catch (e: Throwable) {
             runOnUiThread {
-                if (!isClosing) {
-                    statusText.text = "Сбой кадра: ${e.javaClass.simpleName}: ${e.message}"
-                }
+                statusText.text = "Сбой кадра: ${e.javaClass.simpleName}: ${e.message}"
             }
         } finally {
             imageProxy.close()
@@ -343,13 +253,17 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun speak(text: String) {
-        if (ttsReady && !isClosing) {
+        if (ttsReady) {
             tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "NOMINAL_UTTERANCE")
         }
     }
 
+    private fun finishWithDelay() {
+        camera?.cameraControl?.enableTorch(false)
+        previewView.postDelayed({ finish() }, 300)
+    }
+
     override fun onDestroy() {
-        isScannerOpen = false
         try { unregisterReceiver(stopReceiver) } catch (_: Exception) {}
         camera?.cameraControl?.enableTorch(false)
         cameraExecutor.shutdown()
@@ -357,93 +271,5 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         tts?.stop()
         tts?.shutdown()
         super.onDestroy()
-    }
-
-    private class DetectedBoxesOverlayView(context: Context) : View(context) {
-        private var mainRect: RectF? = null
-        private var boxes: List<DetectedTextBox> = emptyList()
-        private var imgW = 1
-        private var imgH = 1
-
-        // Главная рамка купюры (голубой контур)
-        private val banknotePaint = Paint().apply {
-            color = Color.CYAN
-            style = Paint.Style.STROKE
-            strokeWidth = 6f
-            isAntiAlias = true
-        }
-        private val keywordBoxPaint = Paint().apply {
-            color = Color.GREEN
-            style = Paint.Style.STROKE
-            strokeWidth = 5f
-            isAntiAlias = true
-        }
-        private val regularBoxPaint = Paint().apply {
-            color = Color.YELLOW
-            style = Paint.Style.STROKE
-            strokeWidth = 3f
-            isAntiAlias = true
-        }
-        private val textBgPaint = Paint().apply {
-            color = 0xAA000000.toInt()
-            style = Paint.Style.FILL
-        }
-        private val labelPaint = Paint().apply {
-            color = Color.WHITE
-            textSize = 26f
-            isAntiAlias = true
-        }
-        private val drawRect = RectF()
-
-        fun updateBoxes(
-            banknoteRect: RectF?,
-            newBoxes: List<DetectedTextBox>,
-            imageWidth: Int,
-            imageHeight: Int
-        ) {
-            mainRect = banknoteRect
-            boxes = newBoxes
-            imgW = imageWidth.coerceAtLeast(1)
-            imgH = imageHeight.coerceAtLeast(1)
-            invalidate()
-        }
-
-        override fun onDraw(canvas: Canvas) {
-            super.onDraw(canvas)
-            val viewW = width.toFloat()
-            val viewH = height.toFloat()
-
-            val scale = maxOf(viewW / imgW, viewH / imgH)
-            val offsetX = (viewW - imgW * scale) / 2f
-            val offsetY = (viewH - imgH * scale) / 2f
-
-            // 1. Рисуем главную рамку купюры
-            mainRect?.let { r ->
-                drawRect.set(
-                    r.left * scale + offsetX,
-                    r.top * scale + offsetY,
-                    r.right * scale + offsetX,
-                    r.bottom * scale + offsetY
-                )
-                canvas.drawRoundRect(drawRect, 16f, 16f, banknotePaint)
-            }
-
-            // 2. Рисуем рамки вокруг крупных цифр и крупных заголовков внутри купюры
-            for (box in boxes) {
-                drawRect.set(
-                    box.rect.left * scale + offsetX,
-                    box.rect.top * scale + offsetY,
-                    box.rect.right * scale + offsetX,
-                    box.rect.bottom * scale + offsetY
-                )
-                val paint = if (box.isMatchedKeyword) keywordBoxPaint else regularBoxPaint
-                canvas.drawRect(drawRect, paint)
-
-                val textW = labelPaint.measureText(box.text)
-                val tagTop = (drawRect.top - 30f).coerceAtLeast(0f)
-                canvas.drawRect(drawRect.left, tagTop, drawRect.left + textW + 10f, tagTop + 30f, textBgPaint)
-                canvas.drawText(box.text, drawRect.left + 5f, tagTop + 23f, labelPaint)
-            }
-        }
     }
 }
