@@ -32,8 +32,8 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     companion object {
         const val ACTION_STOP_SCANNER = "com.qin.rubscanner.STOP_SCANNER"
-        private const val CONFIDENCE_THRESHOLD = 0.62f
-        private const val REQUIRED_STABLE_FRAMES = 3
+        private const val CONFIDENCE_THRESHOLD = 0.80f
+        private const val REQUIRED_STABLE_FRAMES = 5
         private const val CYCLE_TIMEOUT_MS = 5000L
         private const val COOLDOWN_AFTER_SPEAK_MS = 2300L
     }
