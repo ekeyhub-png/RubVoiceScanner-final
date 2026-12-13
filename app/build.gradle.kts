@@ -50,6 +50,5 @@ dependencies {
     implementation("androidx.camera:camera-view:$cameraxVersion")
 
     // TensorFlow Lite (офлайн-распознавание с поддержкой FULLY_CONNECTED v12)
-    implementation("org.tensorflow:tensorflow-lite:2.16.1")
-    implementation("org.tensorflow:tensorflow-lite-support:0.4.4")
-}
+    implementation("com.google.ai.edge.litert:litert:1.4.0")
+    implementation("com.google.ai.edge.litert:litert-support:1.4.0")
