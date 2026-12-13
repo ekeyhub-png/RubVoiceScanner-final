@@ -17,6 +17,7 @@ import android.os.Bundle
 import android.speech.tts.TextToSpeech
 import android.util.Size
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
 import android.widget.FrameLayout
 import android.widget.TextView
@@ -40,6 +41,11 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         private const val REQUIRED_STABLE_FRAMES = 1
         private const val CYCLE_TIMEOUT_MS = 7000L
         private const val COOLDOWN_AFTER_SPEAK_MS = 2300L
+        private const val START_GRACE_MS = 800L
+
+        @Volatile
+        var isScannerOpen: Boolean = false
+            private set
     }
 
     private lateinit var previewView: PreviewView
@@ -52,6 +58,7 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private var ttsReady = false
     private var isClosing = false
+    private var openedAtMs = 0L
     private var pauseAnalysisUntil = 0L
 
     private var lastCandidateLabel: String? = null
@@ -62,14 +69,15 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private val stopReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == ACTION_STOP_SCANNER) {
-                isClosing = true
-                finishWithDelay()
+                closeScannerWithVoice()
             }
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        isScannerOpen = true
+        openedAtMs = System.currentTimeMillis()
 
         val root = FrameLayout(this)
         previewView = PreviewView(this).apply {
@@ -107,7 +115,7 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         cameraExecutor = Executors.newSingleThreadExecutor()
         classifier = MoneyClassifier(this)
         statusText.text = if (classifier.isReady()) {
-            "Сканирую весь экран..."
+            "Кнопку можно отпустить. Сканирую..."
         } else {
             "Ошибка: ${classifier.initError ?: "словарь не загружен"}"
         }
@@ -120,8 +128,37 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         if (status == TextToSpeech.SUCCESS) {
             tts?.language = Locale("ru", "RU")
             ttsReady = true
-            speak("Наведите на купюру")
+            if (!isClosing) {
+                speak("Наведите на купюру")
+            }
         }
+    }
+
+    // Любое нажатие физической кнопки на клавиатуре или корпусе закрывает сканер
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+            // Защита 0.8 сек на момент, когда палец ещё держит кнопку запуска
+            if (System.currentTimeMillis() - openedAtMs > START_GRACE_MS) {
+                closeScannerWithVoice()
+                return true
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    private fun closeScannerWithVoice() {
+        if (isClosing) return
+        isClosing = true
+        isScannerOpen = false
+        camera?.cameraControl?.enableTorch(false)
+
+        runOnUiThread {
+            statusText.text = "Приложение закрыто"
+            speak("Приложение закрыто")
+        }
+
+        // Даём 1.4 секунды на произнесение фразы «Приложение закрыто» и завершаем экран
+        previewView.postDelayed({ finish() }, 1400)
     }
 
     private fun playReadyBeep() {
@@ -141,7 +178,6 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     it.setSurfaceProvider(previewView.surfaceProvider)
                 }
 
-                // Соотношение сторон 4:3 (как 3264x2448), оптимальное разрешение для чёткого чтения текста
                 val imageAnalyzer = ImageAnalysis.Builder()
                     .setTargetResolution(Size(1600, 1200))
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
@@ -163,7 +199,6 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 camera?.let { cam ->
                     cam.cameraControl.enableTorch(true)
 
-                    // Снижаем засвет от вспышки на матрице камеры (-2 ступени экспозиции)
                     val exposureState = cam.cameraInfo.exposureState
                     if (exposureState.isExposureCompensationSupported) {
                         val range = exposureState.exposureCompensationRange
@@ -196,26 +231,23 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
             if (rotated !== rawBitmap) rotated.recycle()
 
-            if (prediction == null) {
-                runOnUiThread {
-                    statusText.text = classifier.initError ?: "Ошибка чтения текста"
-                }
-                return
-            }
+            if (prediction == null || isClosing) return
 
             val previewText = if (prediction.rawText.isNotEmpty()) {
                 prediction.rawText.take(65)
             } else {
-                "(текст не виден)"
+                "(крупный текст не виден)"
             }
 
             runOnUiThread {
-                boxesOverlay.updateBoxes(
-                    prediction.boxes,
-                    prediction.imageWidth,
-                    prediction.imageHeight
-                )
-                statusText.text = "Вижу: $previewText"
+                if (!isClosing) {
+                    boxesOverlay.updateBoxes(
+                        prediction.boxes,
+                        prediction.imageWidth,
+                        prediction.imageHeight
+                    )
+                    statusText.text = "Вижу: $previewText"
+                }
             }
 
             if (prediction.label == "background") {
@@ -239,8 +271,10 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     pauseAnalysisUntil = now + COOLDOWN_AFTER_SPEAK_MS
 
                     runOnUiThread {
-                        statusText.text = "Озвучено: $phrase\n($previewText)"
-                        speak(phrase)
+                        if (!isClosing) {
+                            statusText.text = "Озвучено: $phrase\n($previewText)"
+                            speak(phrase)
+                        }
                     }
                     return
                 }
@@ -253,13 +287,17 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 stableFrameCount = 0
 
                 runOnUiThread {
-                    statusText.text = "Номинал не распознан\nВижу: $previewText"
-                    speak("Номинал не распознан")
+                    if (!isClosing) {
+                        statusText.text = "Номинал не распознан\nВижу: $previewText"
+                        speak("Номинал не распознан")
+                    }
                 }
             }
         } catch (e: Throwable) {
             runOnUiThread {
-                statusText.text = "Сбой кадра: ${e.javaClass.simpleName}: ${e.message}"
+                if (!isClosing) {
+                    statusText.text = "Сбой кадра: ${e.javaClass.simpleName}: ${e.message}"
+                }
             }
         } finally {
             imageProxy.close()
@@ -292,12 +330,8 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
     }
 
-    private fun finishWithDelay() {
-        camera?.cameraControl?.enableTorch(false)
-        previewView.postDelayed({ finish() }, 300)
-    }
-
     override fun onDestroy() {
+        isScannerOpen = false
         try { unregisterReceiver(stopReceiver) } catch (_: Exception) {}
         camera?.cameraControl?.enableTorch(false)
         cameraExecutor.shutdown()
