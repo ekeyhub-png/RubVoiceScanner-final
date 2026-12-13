@@ -22,7 +22,8 @@ class KeyAccessibilityService : AccessibilityService() {
     private var focusRequest: AudioFocusRequest? = null
 
     companion object {
-        private const val HOLD_DURATION_MS = 3000L
+        // 1.2 секунды — срабатывает раньше, чем системный перехват Qin F22 Pro
+        private const val HOLD_DURATION_MS = 1200L
         var instance: KeyAccessibilityService? = null
     }
 
@@ -40,7 +41,11 @@ class KeyAccessibilityService : AccessibilityService() {
 
     override fun onKeyEvent(event: KeyEvent): Boolean {
         val code = event.keyCode
-        if (code != KeyEvent.KEYCODE_DPAD_CENTER && code != KeyEvent.KEYCODE_ENTER) {
+        val isTriggerKey = code == KeyEvent.KEYCODE_DPAD_CENTER ||
+                code == KeyEvent.KEYCODE_ENTER ||
+                code == KeyEvent.KEYCODE_NUMPAD_ENTER
+
+        if (!isTriggerKey) {
             return super.onKeyEvent(event)
         }
 
@@ -71,7 +76,11 @@ class KeyAccessibilityService : AccessibilityService() {
         pauseBackgroundMedia()
 
         val intent = Intent(this, ScannerActivity::class.java).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP
+            )
         }
         startActivity(intent)
     }
