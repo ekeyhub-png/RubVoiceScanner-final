@@ -43,6 +43,11 @@ class MoneyClassifier(context: Context) {
             val ok = api.init(dataDir.absolutePath, "rus")
             if (ok) {
                 api.pageSegMode = TessBaseAPI.PageSegMode.PSM_AUTO
+                // Разрешаем распознавать только заглавные русские буквы, цифры и пробелы
+                api.setVariable(
+                    TessBaseAPI.VAR_CHAR_WHITELIST,
+                    "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ0123456789 "
+                )
                 tessApi = api
             } else {
                 initError = "Не удалось запустить Tesseract (rus)"
@@ -71,9 +76,9 @@ class MoneyClassifier(context: Context) {
                 .replace(Regex("\\s+"), " ")
                 .trim()
 
-            val detectedLabel = matchBanknoteFromText(cleaned)
+            val detectedLabel = matchBanknoteStrict(cleaned)
             if (detectedLabel != null) {
-                ClassificationResult(detectedLabel, 0.95f, cleaned)
+                ClassificationResult(detectedLabel, 0.98f, cleaned)
             } else {
                 ClassificationResult("background", 0.1f, cleaned)
             }
@@ -88,7 +93,6 @@ class MoneyClassifier(context: Context) {
         val canvas = Canvas(out)
         val paint = Paint()
 
-        // Перевод в ч/б и лёгкое усиление контраста для потёртых купюр
         val cm = ColorMatrix(
             floatArrayOf(
                 0.45f, 0.45f, 0.45f, 0f, -25f,
@@ -102,32 +106,44 @@ class MoneyClassifier(context: Context) {
         return out
     }
 
-    private fun matchBanknoteFromText(text: String): String? {
-        if (text.isEmpty()) return null
+    private fun matchBanknoteStrict(text: String): String? {
+        if (text.length < 4) return null
 
-        // Признаки того, что перед камерой именно российская купюра, а не случайный ценник
-        val hasCurrencyMarker =
-            text.contains("БАНК") ||
-            text.contains("РОССИ") ||
+        // 1. Стоп-слова: если в кадре ценник, чек или этикетка — сразу отбрасываем
+        val antiBanknoteWords = listOf(
+            "ЦЕНА", "АКЦИЯ", "СКИДКА", "ИТОГО", "СУММА", "ЧЕК", "КАССА",
+            "АРТИКУЛ", "МАССА", "СОСТАВ", "ГОДЕН", "ДАТА", "ТЕЛ", "ИНН"
+        )
+        if (antiBanknoteWords.any { text.contains(it) }) {
+            return null
+        }
+
+        // 2. Строгие маркеры подлинной российской банкноты (их не бывает на ценниках)
+        val hasBankMarker =
             text.contains("БИЛЕТ") ||
-            text.contains("РУБЛ") ||
-            text.contains("ТЫСЯЧ")
+            text.contains("БАНКА") ||
+            text.contains("РОССИ") ||
+            text.contains("ПОДДЕЛК") ||
+            text.contains("ПРЕСЛЕД") ||
+            text.contains("ЗАКОНОМ")
 
-        // 1. Поиск номинала словами (прописью) — самый надёжный признак
+        val hasRublesWord = text.contains("РУБЛ")
+
+        // 3. Поиск номинала словами (с учётом возможных потертых букв на краях)
         val wordLabel = when {
-            text.contains("ПЯТЬ ТЫСЯЧ") || text.contains("ПЯТЬ ТЫС") -> "banknote_5000"
-            text.contains("ДВЕ ТЫСЯЧ") || text.contains("ДВЕ ТЫС") -> "banknote_2000"
-            text.contains("ОДНА ТЫСЯЧ") || text.contains("ТЫСЯЧА") -> "banknote_1000"
+            text.contains("ПЯТЬ ТЫС") -> "banknote_5000"
+            text.contains("ДВЕ ТЫС") -> "banknote_2000"
+            text.contains("ОДНА ТЫС") || text.contains("ТЫСЯЧА") -> "banknote_1000"
             text.contains("ПЯТЬСОТ") -> "banknote_500"
             text.contains("ДВЕСТИ") -> "banknote_200"
-            text.contains("СТО РУБ") || Regex("\\bСТО\\b").containsMatchIn(text) -> "banknote_100"
+            Regex("\\bСТО\\b").containsMatchIn(text) -> "banknote_100"
             text.contains("ПЯТЬДЕСЯТ") -> "banknote_50"
             text.contains("ДЕСЯТЬ") -> "banknote_10"
-            text.contains("ПЯТЬ РУБ") -> "banknote_5"
+            Regex("\\bПЯТЬ\\b").containsMatchIn(text) && !text.contains("ТЫС") -> "banknote_5"
             else -> null
         }
 
-        // 2. Поиск номинала цифрами (отдельные числа)
+        // 4. Поиск номинала цифрами
         val numbers = Regex("\\b(5000|2000|1000|500|200|100|50|10|5)\\b")
             .findAll(text)
             .map { it.value }
@@ -146,17 +162,19 @@ class MoneyClassifier(context: Context) {
             else -> null
         }
 
-        // Сверка:
-        // а) Если совпали и слово, и цифра — 100% попадание
+        // Правила допуска (проходит только реальная купюра):
+        // Правило 1: Слово и цифра совпали (например, «ДВЕ ТЫСЯЧИ» и «2000») — безошибочно
         if (wordLabel != null && digitLabel != null && wordLabel == digitLabel) {
             return wordLabel
         }
-        // б) Если чётко прочиталось слово номинала (например «ДВЕ ТЫСЯЧИ» или «ПЯТЬСОТ»)
-        if (wordLabel != null) {
+
+        // Правило 2: Если слово и цифра спорят (например, край нуля обрезан: «ПЯТЬ ТЫСЯЧ» и «500») — верим слову
+        if (wordLabel != null && (hasBankMarker || hasRublesWord || wordLabel.endsWith("000") || wordLabel == "banknote_500" || wordLabel == "banknote_200" || wordLabel == "banknote_50")) {
             return wordLabel
         }
-        // в) Если прочиталась цифра И рядом есть слово «БАНКА» / «РОССИИ» / «РУБЛЕЙ» / «БИЛЕТ»
-        if (digitLabel != null && hasCurrencyMarker) {
+
+        // Правило 3: Голая цифра срабатывает ТОЛЬКО если рядом есть строгий маркер Банка России («БИЛЕТ», «БАНКА», «РОССИИ», «ЗАКОНОМ»)
+        if (digitLabel != null && hasBankMarker) {
             return digitLabel
         }
 
