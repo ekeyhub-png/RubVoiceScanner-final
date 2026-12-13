@@ -2,11 +2,7 @@ package com.qin.rubscanner
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.Canvas
-import android.graphics.ColorMatrix
-import android.graphics.ColorMatrixColorFilter
 import android.graphics.Matrix
-import android.graphics.Paint
 import android.graphics.RectF
 import com.googlecode.tesseract.android.TessBaseAPI
 import java.io.File
@@ -53,7 +49,7 @@ class MoneyClassifier(context: Context) {
             val api = TessBaseAPI()
             val ok = api.init(dataDir.absolutePath, "rus")
             if (ok) {
-                api.pageSegMode = TessBaseAPI.PageSegMode.PSM_AUTO
+                api.pageSegMode = TessBaseAPI.PageSegMode.PSM_SPARSE_TEXT
                 api.setVariable(
                     TessBaseAPI.VAR_CHAR_WHITELIST,
                     "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ0123456789 "
@@ -63,7 +59,7 @@ class MoneyClassifier(context: Context) {
                 initError = "Не удалось запустить Tesseract (rus)"
             }
         } catch (e: Throwable) {
-            initError = "${e.javaClass.simpleName}: ${e.message}"
+            initError = "${e.javaClass.simpleName}:${e.message}"
         }
     }
 
@@ -73,26 +69,26 @@ class MoneyClassifier(context: Context) {
         val api = tessApi ?: return null
 
         return try {
-            val normalPass = runOcrPass(api, bitmap, isUpsideDown = false)
-            if (normalPass.label != "background") {
-                return normalPass
+            val angles = intArrayOf(0, 180, 90, 270)
+            var bestFallback: ClassificationResult? = null
+
+            for (angle in angles) {
+                val oriented = if (angle == 0) bitmap else rotateBitmap(bitmap, angle)
+                val pass = runOcrPass(api, oriented, angle, bitmap.width, bitmap.height)
+                if (oriented !== bitmap) {
+                    oriented.recycle()
+                }
+
+                if (pass.label != "background") {
+                    return pass
+                }
+
+                if (bestFallback == null || pass.rawText.length > bestFallback.rawText.length) {
+                    bestFallback = pass
+                }
             }
 
-            val rotated180 = rotate180(bitmap)
-            val upsideDownPass = runOcrPass(api, rotated180, isUpsideDown = true)
-            if (rotated180 !== bitmap) {
-                rotated180.recycle()
-            }
-
-            if (upsideDownPass.label != "background") {
-                return upsideDownPass
-            }
-
-            if (upsideDownPass.rawText.length > normalPass.rawText.length) {
-                upsideDownPass
-            } else {
-                normalPass
-            }
+            bestFallback
         } catch (e: Throwable) {
             initError = "OCR error: ${e.message}"
             null
@@ -102,10 +98,11 @@ class MoneyClassifier(context: Context) {
     private fun runOcrPass(
         api: TessBaseAPI,
         source: Bitmap,
-        isUpsideDown: Boolean
+        angle: Int,
+        origWidth: Int,
+        origHeight: Int
     ): ClassificationResult {
-        val prepared = toHighContrastGrayscale(source)
-        api.setImage(prepared)
+        api.setImage(source)
         val raw = api.utF8Text ?: ""
 
         val boxes = mutableListOf<DetectedTextBox>()
@@ -124,16 +121,7 @@ class MoneyClassifier(context: Context) {
 
                 val rect = iterator.getBoundingRect(TessBaseAPI.PageIteratorLevel.RIL_WORD)
                 if (word.isNotEmpty() && rect != null) {
-                    val mappedRect = if (isUpsideDown) {
-                        RectF(
-                            w - rect.right.toFloat(),
-                            h - rect.bottom.toFloat(),
-                            w - rect.left.toFloat(),
-                            h - rect.top.toFloat()
-                        )
-                    } else {
-                        RectF(rect)
-                    }
+                    val mappedRect = mapRectBack(RectF(rect), angle, w, h)
                     boxes.add(
                         DetectedTextBox(
                             rect = mappedRect,
@@ -146,21 +134,26 @@ class MoneyClassifier(context: Context) {
             iterator.delete()
         }
 
-        if (prepared !== source) {
-            prepared.recycle()
-        }
-
         val cleaned = raw.uppercase()
             .replace('Ё', 'Е')
             .replace(Regex("[^А-Я0-9\\s]"), " ")
             .replace(Regex("\\s+"), " ")
             .trim()
 
-        val detectedLabel = matchBanknoteStrict(cleaned)
+        val detectedLabel = matchBanknoteSmart(cleaned)
         return if (detectedLabel != null) {
-            ClassificationResult(detectedLabel, 0.98f, cleaned, boxes, source.width, source.height)
+            ClassificationResult(detectedLabel, 0.96f, cleaned, boxes, origWidth, origHeight)
         } else {
-            ClassificationResult("background", 0.1f, cleaned, boxes, source.width, source.height)
+            ClassificationResult("background", 0.1f, cleaned, boxes, origWidth, origHeight)
+        }
+    }
+
+    private fun mapRectBack(r: RectF, angle: Int, rotW: Float, rotH: Float): RectF {
+        return when (angle) {
+            180 -> RectF(rotW - r.right, rotH - r.bottom, rotW - r.left, rotH - r.top)
+            90 -> RectF(r.top, rotW - r.right, r.bottom, rotW - r.left)
+            270 -> RectF(rotH - r.bottom, r.left, rotH - r.top, r.right)
+            else -> r
         }
     }
 
@@ -173,31 +166,13 @@ class MoneyClassifier(context: Context) {
         return keywords.any { word.contains(it) }
     }
 
-    private fun rotate180(src: Bitmap): Bitmap {
-        val matrix = Matrix().apply { postRotate(180f) }
+    private fun rotateBitmap(src: Bitmap, angle: Int): Bitmap {
+        val matrix = Matrix().apply { postRotate(angle.toFloat()) }
         return Bitmap.createBitmap(src, 0, 0, src.width, src.height, matrix, true)
     }
 
-    private fun toHighContrastGrayscale(src: Bitmap): Bitmap {
-        val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(out)
-        val paint = Paint()
-
-        val cm = ColorMatrix(
-            floatArrayOf(
-                0.45f, 0.45f, 0.45f, 0f, -25f,
-                0.45f, 0.45f, 0.45f, 0f, -25f,
-                0.45f, 0.45f, 0.45f, 0f, -25f,
-                0f,    0f,    0f,    1f, 0f
-            )
-        )
-        paint.colorFilter = ColorMatrixColorFilter(cm)
-        canvas.drawBitmap(src, 0f, 0f, paint)
-        return out
-    }
-
-    private fun matchBanknoteStrict(text: String): String? {
-        if (text.length < 4) return null
+    private fun matchBanknoteSmart(text: String): String? {
+        if (text.length < 3) return null
 
         val antiBanknoteWords = listOf(
             "ЦЕНА", "АКЦИЯ", "СКИДКА", "ИТОГО", "СУММА", "ЧЕК", "КАССА",
@@ -207,31 +182,41 @@ class MoneyClassifier(context: Context) {
             return null
         }
 
-        val hasBankMarker =
-            text.contains("БИЛЕТ") ||
-            text.contains("БАНКА") ||
-            text.contains("РОССИ") ||
-            text.contains("ПОДДЕЛК") ||
-            text.contains("ПРЕСЛЕД") ||
-            text.contains("ЗАКОНОМ")
+        val lettersNormalized = text
+            .replace('0', 'О')
+            .replace('6', 'Б')
+            .replace('3', 'З')
+            .replace('4', 'Ч')
 
-        val hasRublesWord = text.contains("РУБЛ")
+        val digitsNormalized = text
+            .replace('О', '0')
+            .replace('З', '3')
+
+        val hasBankMarker =
+            lettersNormalized.contains("БИЛЕТ") ||
+            lettersNormalized.contains("БАНК") ||
+            lettersNormalized.contains("РОССИ") ||
+            lettersNormalized.contains("ПОДДЕЛ") ||
+            lettersNormalized.contains("ПРЕСЛЕД") ||
+            lettersNormalized.contains("ЗАКОН")
+
+        val hasRublesWord = lettersNormalized.contains("РУБЛ")
 
         val wordLabel = when {
-            text.contains("ПЯТЬ ТЫС") -> "banknote_5000"
-            text.contains("ДВЕ ТЫС") -> "banknote_2000"
-            text.contains("ОДНА ТЫС") || text.contains("ТЫСЯЧА") -> "banknote_1000"
-            text.contains("ПЯТЬСОТ") -> "banknote_500"
-            text.contains("ДВЕСТИ") -> "banknote_200"
-            Regex("\\bСТО\\b").containsMatchIn(text) -> "banknote_100"
-            text.contains("ПЯТЬДЕСЯТ") -> "banknote_50"
-            text.contains("ДЕСЯТЬ") -> "banknote_10"
-            Regex("\\bПЯТЬ\\b").containsMatchIn(text) && !text.contains("ТЫС") -> "banknote_5"
+            lettersNormalized.contains("ПЯТЬ ТЫС") || lettersNormalized.contains("ПЯТЬТЫС") -> "banknote_5000"
+            lettersNormalized.contains("ДВЕ ТЫС") || lettersNormalized.contains("ДВЕТЫС") -> "banknote_2000"
+            lettersNormalized.contains("ОДНА ТЫС") || lettersNormalized.contains("ТЫСЯЧ") -> "banknote_1000"
+            lettersNormalized.contains("ПЯТЬСОТ") -> "banknote_500"
+            lettersNormalized.contains("ДВЕСТИ") -> "banknote_200"
+            Regex("\\bСТО\\b").containsMatchIn(lettersNormalized) -> "banknote_100"
+            lettersNormalized.contains("ПЯТЬДЕСЯТ") -> "banknote_50"
+            lettersNormalized.contains("ДЕСЯТЬ") -> "banknote_10"
+            Regex("\\bПЯТЬ\\b").containsMatchIn(lettersNormalized) && !lettersNormalized.contains("ТЫС") -> "banknote_5"
             else -> null
         }
 
         val numbers = Regex("\\b(5000|2000|1000|500|200|100|50|10|5)\\b")
-            .findAll(text)
+            .findAll(digitsNormalized)
             .map { it.value }
             .toSet()
 
@@ -252,11 +237,11 @@ class MoneyClassifier(context: Context) {
             return wordLabel
         }
 
-        if (wordLabel != null && (hasBankMarker || hasRublesWord || wordLabel.endsWith("000") || wordLabel == "banknote_500" || wordLabel == "banknote_200" || wordLabel == "banknote_50")) {
+        if (wordLabel != null && (hasBankMarker || hasRublesWord || wordLabel != "banknote_5")) {
             return wordLabel
         }
 
-        if (digitLabel != null && hasBankMarker) {
+        if (digitLabel != null && (hasBankMarker || hasRublesWord)) {
             return digitLabel
         }
 
