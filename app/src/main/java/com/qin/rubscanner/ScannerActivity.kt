@@ -15,6 +15,7 @@ import android.media.ToneGenerator
 import android.os.Build
 import android.os.Bundle
 import android.speech.tts.TextToSpeech
+import android.util.Size
 import android.view.Gravity
 import android.view.View
 import android.widget.FrameLayout
@@ -36,7 +37,7 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     companion object {
         const val ACTION_STOP_SCANNER = "com.qin.rubscanner.STOP_SCANNER"
-        private const val REQUIRED_STABLE_FRAMES = 2
+        private const val REQUIRED_STABLE_FRAMES = 1
         private const val CYCLE_TIMEOUT_MS = 7000L
         private const val COOLDOWN_AFTER_SPEAK_MS = 2300L
     }
@@ -130,6 +131,7 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         } catch (_: Exception) {}
     }
 
+    @Suppress("DEPRECATION")
     private fun startCamera() {
         val cameraProviderFuture = ProcessCameraProvider.getInstance(this)
         cameraProviderFuture.addListener({
@@ -139,7 +141,9 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     it.setSurfaceProvider(previewView.surfaceProvider)
                 }
 
+                // Соотношение сторон 4:3 (как 3264x2448), оптимальное разрешение для чёткого чтения текста
                 val imageAnalyzer = ImageAnalysis.Builder()
+                    .setTargetResolution(Size(1600, 1200))
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                     .build()
                     .also {
@@ -155,7 +159,18 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     preview,
                     imageAnalyzer
                 )
-                camera?.cameraControl?.enableTorch(true)
+
+                camera?.let { cam ->
+                    cam.cameraControl.enableTorch(true)
+
+                    // Снижаем засвет от вспышки на матрице камеры (-2 ступени экспозиции)
+                    val exposureState = cam.cameraInfo.exposureState
+                    if (exposureState.isExposureCompensationSupported) {
+                        val range = exposureState.exposureCompensationRange
+                        val targetExposure = (-2).coerceIn(range.lower, range.upper)
+                        cam.cameraControl.setExposureCompensationIndex(targetExposure)
+                    }
+                }
 
                 cycleStartTime = System.currentTimeMillis()
                 playReadyBeep()
@@ -177,7 +192,6 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             val rawBitmap = imageProxy.toBitmap()
             val rotated = if (rotation != 0) rotateBitmap(rawBitmap, rotation) else rawBitmap
 
-            // Сканируем весь кадр целиком без обрезки
             val prediction = classifier.classify(rotated)
 
             if (rotated !== rawBitmap) rotated.recycle()
@@ -293,7 +307,6 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         super.onDestroy()
     }
 
-    // Прозрачный слой поверх всего экрана, который обводит рамками найденный текст и цифры
     private class DetectedBoxesOverlayView(context: Context) : View(context) {
         private var boxes: List<DetectedTextBox> = emptyList()
         private var imgW = 1
@@ -336,7 +349,6 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             val viewW = width.toFloat()
             val viewH = height.toFloat()
 
-            // Сопоставляем координаты с режимом FILL_CENTER превью камеры
             val scale = maxOf(viewW / imgW, viewH / imgH)
             val offsetX = (viewW - imgW * scale) / 2f
             val offsetY = (viewH - imgH * scale) / 2f
