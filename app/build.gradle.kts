@@ -48,6 +48,7 @@ dependencies {
     implementation("androidx.camera:camera-camera2:$cameraxVersion")
     implementation("androidx.camera:camera-lifecycle:$cameraxVersion")
     implementation("androidx.camera:camera-view:$cameraxVersion")
+}
 
     // TensorFlow Lite (офлайн-распознавание с поддержкой FULLY_CONNECTED v12)
     implementation("com.google.ai.edge.litert:litert:1.4.0")
