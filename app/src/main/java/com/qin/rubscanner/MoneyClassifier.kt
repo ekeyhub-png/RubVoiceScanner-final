@@ -63,7 +63,7 @@ class MoneyClassifier(context: Context) {
                 initError = "Не удалось запустить Tesseract (rus)"
             }
         } catch (e: Throwable) {
-            initError = "${e.javaClass.simpleName}:${e.message}"
+            initError = "${e.javaClass.simpleName}: ${e.message}"
         }
     }
 
@@ -73,13 +73,11 @@ class MoneyClassifier(context: Context) {
         val api = tessApi ?: return null
 
         return try {
-            // Проход 1: обычное положение (0°)
             val normalPass = runOcrPass(api, bitmap, isUpsideDown = false)
             if (normalPass.label != "background") {
                 return normalPass
             }
 
-            // Проход 2: если купюра подана вверх ногами — поворачиваем кадр на 180°
             val rotated180 = rotate180(bitmap)
             val upsideDownPass = runOcrPass(api, rotated180, isUpsideDown = true)
             if (rotated180 !== bitmap) {
@@ -90,7 +88,6 @@ class MoneyClassifier(context: Context) {
                 return upsideDownPass
             }
 
-            // Возвращаем тот проход, где удалось прочитать больше осмысленных символов
             if (upsideDownPass.rawText.length > normalPass.rawText.length) {
                 upsideDownPass
             } else {
@@ -115,7 +112,6 @@ class MoneyClassifier(context: Context) {
         val w = source.width.toFloat()
         val h = source.height.toFloat()
 
-        // Собираем координаты всех распознанных слов для отрисовки рамок на экране
         val iterator = api.resultIterator
         if (iterator != null) {
             iterator.begin()
@@ -129,7 +125,6 @@ class MoneyClassifier(context: Context) {
                 val rect = iterator.getBoundingRect(TessBaseAPI.PageIteratorLevel.RIL_WORD)
                 if (word.isNotEmpty() && rect != null) {
                     val mappedRect = if (isUpsideDown) {
-                        // Переводим координаты перевёрнутого кадра обратно в нормальные координаты экрана
                         RectF(
                             w - rect.right.toFloat(),
                             h - rect.bottom.toFloat(),
@@ -257,4 +252,21 @@ class MoneyClassifier(context: Context) {
             return wordLabel
         }
 
-        if (wordLabel != null && (hasBankMarker || hasRublesWord || wordLabel.endsWith("000") || wordLabel == "
+        if (wordLabel != null && (hasBankMarker || hasRublesWord || wordLabel.endsWith("000") || wordLabel == "banknote_500" || wordLabel == "banknote_200" || wordLabel == "banknote_50")) {
+            return wordLabel
+        }
+
+        if (digitLabel != null && hasBankMarker) {
+            return digitLabel
+        }
+
+        return null
+    }
+
+    fun close() {
+        try {
+            tessApi?.recycle()
+        } catch (_: Throwable) {}
+        tessApi = null
+    }
+}
