@@ -49,7 +49,8 @@ class MoneyClassifier(context: Context) {
             val api = TessBaseAPI()
             val ok = api.init(dataDir.absolutePath, "rus")
             if (ok) {
-                api.pageSegMode = TessBaseAPI.PageSegMode.PSM_SPARSE_TEXT
+                // PSM_AUTO стабильнее собирает крупные цифры и заголовки купюры
+                api.pageSegMode = TessBaseAPI.PageSegMode.PSM_AUTO
                 api.setVariable(
                     TessBaseAPI.VAR_CHAR_WHITELIST,
                     "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ0123456789 "
@@ -59,7 +60,7 @@ class MoneyClassifier(context: Context) {
                 initError = "Не удалось запустить Tesseract (rus)"
             }
         } catch (e: Throwable) {
-            initError = "${e.javaClass.simpleName}:${e.message}"
+            initError = "${e.javaClass.simpleName}: ${e.message}"
         }
     }
 
@@ -69,17 +70,22 @@ class MoneyClassifier(context: Context) {
         val api = tessApi ?: return null
 
         return try {
+            // Сжимаем до ~800px по длинной стороне: крупные цифры перестают казаться Tesseract'у графикой,
+            // а мелкий фоновый шрифт и микротекст исчезают
+            val normalized = downscaleForLargeFont(bitmap, 800)
+
             val angles = intArrayOf(0, 180, 90, 270)
             var bestFallback: ClassificationResult? = null
 
             for (angle in angles) {
-                val oriented = if (angle == 0) bitmap else rotateBitmap(bitmap, angle)
-                val pass = runOcrPass(api, oriented, angle, bitmap.width, bitmap.height)
-                if (oriented !== bitmap) {
+                val oriented = if (angle == 0) normalized else rotateBitmap(normalized, angle)
+                val pass = runOcrPass(api, oriented, angle, normalized.width, normalized.height)
+                if (oriented !== normalized) {
                     oriented.recycle()
                 }
 
                 if (pass.label != "background") {
+                    if (normalized !== bitmap) normalized.recycle()
                     return pass
                 }
 
@@ -88,11 +94,21 @@ class MoneyClassifier(context: Context) {
                 }
             }
 
+            if (normalized !== bitmap) normalized.recycle()
             bestFallback
         } catch (e: Throwable) {
             initError = "OCR error: ${e.message}"
             null
         }
+    }
+
+    private fun downscaleForLargeFont(src: Bitmap, maxSide: Int): Bitmap {
+        val currentMax = maxOf(src.width, src.height)
+        if (currentMax <= maxSide) return src
+        val scale = maxSide.toFloat() / currentMax.toFloat()
+        val newW = (src.width * scale).toInt().coerceAtLeast(1)
+        val newH = (src.height * scale).toInt().coerceAtLeast(1)
+        return Bitmap.createScaledBitmap(src, newW, newH, true)
     }
 
     private fun runOcrPass(
@@ -103,11 +119,14 @@ class MoneyClassifier(context: Context) {
         origHeight: Int
     ): ClassificationResult {
         api.setImage(source)
-        val raw = api.utF8Text ?: ""
 
         val boxes = mutableListOf<DetectedTextBox>()
+        val validWords = mutableListOf<String>()
         val w = source.width.toFloat()
         val h = source.height.toFloat()
+
+        // Минимальная высота рамки слова (3.2% от меньшей стороны кадра) — отсекаем микротекст и шум
+        val minBoxHeight = minOf(w, h) * 0.032f
 
         val iterator = api.resultIterator
         if (iterator != null) {
@@ -120,8 +139,9 @@ class MoneyClassifier(context: Context) {
                     ?.trim() ?: ""
 
                 val rect = iterator.getBoundingRect(TessBaseAPI.PageIteratorLevel.RIL_WORD)
-                if (word.isNotEmpty() && rect != null) {
+                if (word.isNotEmpty() && rect != null && rect.height() >= minBoxHeight) {
                     val mappedRect = mapRectBack(RectF(rect), angle, w, h)
+                    validWords.add(word)
                     boxes.add(
                         DetectedTextBox(
                             rect = mappedRect,
@@ -134,13 +154,9 @@ class MoneyClassifier(context: Context) {
             iterator.delete()
         }
 
-        val cleaned = raw.uppercase()
-            .replace('Ё', 'Е')
-            .replace(Regex("[^А-Я0-9\\s]"), " ")
-            .replace(Regex("\\s+"), " ")
-            .trim()
-
+        val cleaned = validWords.joinToString(" ")
         val detectedLabel = matchBanknoteSmart(cleaned)
+
         return if (detectedLabel != null) {
             ClassificationResult(detectedLabel, 0.96f, cleaned, boxes, origWidth, origHeight)
         } else {
