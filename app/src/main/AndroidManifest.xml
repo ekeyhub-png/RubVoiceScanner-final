@@ -24,7 +24,7 @@
 
         <activity
             android:name=".ScannerActivity"
-            android:exported="false"
+            android:exported="true"
             android:launchMode="singleTop"
             android:screenOrientation="portrait"
             android:showWhenLocked="true"
