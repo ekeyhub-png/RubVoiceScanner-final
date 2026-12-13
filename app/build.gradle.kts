@@ -4,8 +4,15 @@ plugins {
 }
 
 android {
-    namespace = "com.qin.rubscanner"
-    compileSdk = 34
+    // ...
+    aaptOptions {
+        noCompress "tflite"
+    }
+    // Для новых версий Android Gradle Plugin (AGP 8+):
+    // androidResources {
+    //     noCompress += "tflite"
+    // }
+}
 
     defaultConfig {
         applicationId = "com.qin.rubscanner"
