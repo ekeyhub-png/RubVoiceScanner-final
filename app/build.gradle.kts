@@ -4,15 +4,8 @@ plugins {
 }
 
 android {
-    // ...
-    aaptOptions {
-        noCompress "tflite"
-    }
-    // Для новых версий Android Gradle Plugin (AGP 8+):
-    // androidResources {
-    //     noCompress += "tflite"
-    // }
-}
+    namespace = "com.qin.rubscanner"
+    compileSdk = 34
 
     defaultConfig {
         applicationId = "com.qin.rubscanner"
@@ -27,27 +20,27 @@ android {
             isMinifyEnabled = false
         }
     }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+
     kotlinOptions {
         jvmTarget = "17"
     }
+
     androidResources {
         noCompress += "tflite"
     }
 }
 
 dependencies {
-    // Основной движок TFLite (понимает FULLY_CONNECTED v12)
-    implementation 'org.tensorflow:tensorflow-lite:2.16.1'
-    
-    // Если в проекте используются эти модули — обновите их тоже, 
-    // иначе при сборке будет конфликт версий:
-    implementation 'org.tensorflow:tensorflow-lite-support:0.4.4'
-    // implementation 'org.tensorflow:tensorflow-lite-gpu:2.16.1'
-}
+    // Базовые библиотеки Android
+    implementation("androidx.core:core-ktx:1.12.0")
+    implementation("androidx.appcompat:appcompat:1.6.1")
+    implementation("com.google.android.material:material:1.11.0")
+    implementation("androidx.constraintlayout:constraintlayout:2.1.4")
 
     // CameraX
     val cameraxVersion = "1.3.1"
@@ -56,7 +49,7 @@ dependencies {
     implementation("androidx.camera:camera-lifecycle:$cameraxVersion")
     implementation("androidx.camera:camera-view:$cameraxVersion")
 
-    // TensorFlow Lite (офлайн-распознавание)
+    // TensorFlow Lite (офлайн-распознавание с поддержкой FULLY_CONNECTED v12)
     implementation("org.tensorflow:tensorflow-lite:2.16.1")
     implementation("org.tensorflow:tensorflow-lite-support:0.4.4")
 }
