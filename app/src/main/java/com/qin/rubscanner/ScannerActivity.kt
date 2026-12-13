@@ -99,7 +99,7 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         statusText.text = if (classifier.isReady()) {
             "Наведите на купюру..."
         } else {
-            "Ошибка: ${classifier.initError ?: "модель не загружена"}"
+            "Ошибка модели: ${classifier.initError ?: "не загружена"}"
         }
         tts = TextToSpeech(this, this)
 
@@ -123,22 +123,21 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private fun startCamera() {
         val cameraProviderFuture = ProcessCameraProvider.getInstance(this)
         cameraProviderFuture.addListener({
-            val cameraProvider = cameraProviderFuture.get()
-            val preview = Preview.Builder().build().also {
-                it.setSurfaceProvider(previewView.surfaceProvider)
-            }
-
-            val imageAnalyzer = ImageAnalysis.Builder()
-                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
-                .build()
-                .also {
-                    it.setAnalyzer(cameraExecutor) { imageProxy ->
-                        processFrame(imageProxy)
-                    }
+            try {
+                val cameraProvider = cameraProviderFuture.get()
+                val preview = Preview.Builder().build().also {
+                    it.setSurfaceProvider(previewView.surfaceProvider)
                 }
 
-            try {
+                val imageAnalyzer = ImageAnalysis.Builder()
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                    .build()
+                    .also {
+                        it.setAnalyzer(cameraExecutor) { imageProxy ->
+                            processFrame(imageProxy)
+                        }
+                    }
+
                 cameraProvider.unbindAll()
                 camera = cameraProvider.bindToLifecycle(
                     this,
@@ -150,83 +149,85 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
                 cycleStartTime = System.currentTimeMillis()
                 playReadyBeep()
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                statusText.text = "Ошибка камеры: ${e.message}"
                 speak("Ошибка камеры")
             }
         }, ContextCompat.getMainExecutor(this))
     }
 
     private fun processFrame(imageProxy: ImageProxy) {
-        if (isClosing) {
-            imageProxy.close()
-            return
-        }
+        try {
+            if (isClosing) return
 
-        val now = System.currentTimeMillis()
-        if (now < pauseAnalysisUntil) {
-            imageProxy.close()
-            return
-        }
+            val now = System.currentTimeMillis()
+            if (now < pauseAnalysisUntil) return
 
-        val rotation = imageProxy.imageInfo.rotationDegrees
-        val rawBitmap = imageProxy.toBitmap()
-        imageProxy.close()
+            val rotation = imageProxy.imageInfo.rotationDegrees
+            val rawBitmap = imageProxy.toBitmap()
 
-        val bitmap = if (rotation != 0) rotateBitmap(rawBitmap, rotation) else rawBitmap
-        val prediction = classifier.classify(bitmap)
+            val bitmap = if (rotation != 0) rotateBitmap(rawBitmap, rotation) else rawBitmap
+            val prediction = classifier.classify(bitmap)
 
-        if (prediction == null) {
-            runOnUiThread {
-                statusText.text = classifier.initError ?: "Ошибка инференса модели"
-            }
-            return
-        }
-
-        val confPercent = (prediction.confidence * 100).toInt()
-        runOnUiThread {
-            statusText.text = "${prediction.label}: $confPercent%"
-        }
-
-        if (prediction.label == "background" && prediction.confidence >= 0.55f) {
-            lastSpokenLabel = null
-            stableFrameCount = 0
-        }
-
-        if (prediction.label != "background" && prediction.confidence >= CONFIDENCE_THRESHOLD) {
-            if (prediction.label == lastCandidateLabel) {
-                stableFrameCount++
-            } else {
-                lastCandidateLabel = prediction.label
-                stableFrameCount = 1
-            }
-
-            if (stableFrameCount >= REQUIRED_STABLE_FRAMES && prediction.label != lastSpokenLabel) {
-                val phrase = formatRussianNominal(prediction.label)
-                lastSpokenLabel = prediction.label
-                stableFrameCount = 0
-                cycleStartTime = now
-                pauseAnalysisUntil = now + COOLDOWN_AFTER_SPEAK_MS
-
+            if (prediction == null) {
                 runOnUiThread {
-                    statusText.text = "Озвучено: $phrase"
-                    speak(phrase)
+                    statusText.text = classifier.initError ?: "Ошибка инференса модели"
                 }
                 return
             }
-        } else {
-            stableFrameCount = 0
-        }
 
-        if (now - cycleStartTime > CYCLE_TIMEOUT_MS) {
-            cycleStartTime = now
-            pauseAnalysisUntil = now + COOLDOWN_AFTER_SPEAK_MS
-            lastCandidateLabel = null
-            stableFrameCount = 0
-
+            val confPercent = (prediction.confidence * 100).toInt()
             runOnUiThread {
-                statusText.text = "Номинал не распознан (жду следующую...)"
-                speak("Номинал не распознан")
+                statusText.text = "${prediction.label}: $confPercent%"
             }
+
+            if (prediction.label == "background" && prediction.confidence >= 0.55f) {
+                lastSpokenLabel = null
+                stableFrameCount = 0
+            }
+
+            if (prediction.label != "background" && prediction.confidence >= CONFIDENCE_THRESHOLD) {
+                if (prediction.label == lastCandidateLabel) {
+                    stableFrameCount++
+                } else {
+                    lastCandidateLabel = prediction.label
+                    stableFrameCount = 1
+                }
+
+                if (stableFrameCount >= REQUIRED_STABLE_FRAMES && prediction.label != lastSpokenLabel) {
+                    val phrase = formatRussianNominal(prediction.label)
+                    lastSpokenLabel = prediction.label
+                    stableFrameCount = 0
+                    cycleStartTime = now
+                    pauseAnalysisUntil = now + COOLDOWN_AFTER_SPEAK_MS
+
+                    runOnUiThread {
+                        statusText.text = "Озвучено: $phrase"
+                        speak(phrase)
+                    }
+                    return
+                }
+            } else {
+                stableFrameCount = 0
+            }
+
+            if (now - cycleStartTime > CYCLE_TIMEOUT_MS) {
+                cycleStartTime = now
+                pauseAnalysisUntil = now + COOLDOWN_AFTER_SPEAK_MS
+                lastCandidateLabel = null
+                stableFrameCount = 0
+
+                runOnUiThread {
+                    statusText.text = "Номинал не распознан (жду следующую...)"
+                    speak("Номинал не распознан")
+                }
+            }
+        } catch (e: Throwable) {
+            runOnUiThread {
+                statusText.text = "Сбой кадра: ${e.javaClass.simpleName}: ${e.message}"
+            }
+        } finally {
+            imageProxy.close()
         }
     }
 
