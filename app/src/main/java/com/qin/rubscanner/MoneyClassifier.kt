@@ -5,15 +5,26 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
+import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.RectF
 import com.googlecode.tesseract.android.TessBaseAPI
 import java.io.File
 import java.io.FileOutputStream
 
+data class DetectedTextBox(
+    val rect: RectF,
+    val text: String,
+    val isMatchedKeyword: Boolean
+)
+
 data class ClassificationResult(
     val label: String,
     val confidence: Float,
-    val rawText: String = ""
+    val rawText: String = "",
+    val boxes: List<DetectedTextBox> = emptyList(),
+    val imageWidth: Int = 1,
+    val imageHeight: Int = 1
 )
 
 class MoneyClassifier(context: Context) {
@@ -43,7 +54,6 @@ class MoneyClassifier(context: Context) {
             val ok = api.init(dataDir.absolutePath, "rus")
             if (ok) {
                 api.pageSegMode = TessBaseAPI.PageSegMode.PSM_AUTO
-                // Разрешаем распознавать только заглавные русские буквы, цифры и пробелы
                 api.setVariable(
                     TessBaseAPI.VAR_CHAR_WHITELIST,
                     "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ0123456789 "
@@ -53,7 +63,7 @@ class MoneyClassifier(context: Context) {
                 initError = "Не удалось запустить Tesseract (rus)"
             }
         } catch (e: Throwable) {
-            initError = "${e.javaClass.simpleName}: ${e.message}"
+            initError = "${e.javaClass.simpleName}:${e.message}"
         }
     }
 
@@ -63,29 +73,114 @@ class MoneyClassifier(context: Context) {
         val api = tessApi ?: return null
 
         return try {
-            val prepared = toHighContrastGrayscale(bitmap)
-            api.setImage(prepared)
-            val raw = api.utF8Text ?: ""
-            if (prepared !== bitmap) {
-                prepared.recycle()
+            // Проход 1: обычное положение (0°)
+            val normalPass = runOcrPass(api, bitmap, isUpsideDown = false)
+            if (normalPass.label != "background") {
+                return normalPass
             }
 
-            val cleaned = raw.uppercase()
-                .replace('Ё', 'Е')
-                .replace(Regex("[^А-Я0-9\\s]"), " ")
-                .replace(Regex("\\s+"), " ")
-                .trim()
+            // Проход 2: если купюра подана вверх ногами — поворачиваем кадр на 180°
+            val rotated180 = rotate180(bitmap)
+            val upsideDownPass = runOcrPass(api, rotated180, isUpsideDown = true)
+            if (rotated180 !== bitmap) {
+                rotated180.recycle()
+            }
 
-            val detectedLabel = matchBanknoteStrict(cleaned)
-            if (detectedLabel != null) {
-                ClassificationResult(detectedLabel, 0.98f, cleaned)
+            if (upsideDownPass.label != "background") {
+                return upsideDownPass
+            }
+
+            // Возвращаем тот проход, где удалось прочитать больше осмысленных символов
+            if (upsideDownPass.rawText.length > normalPass.rawText.length) {
+                upsideDownPass
             } else {
-                ClassificationResult("background", 0.1f, cleaned)
+                normalPass
             }
         } catch (e: Throwable) {
             initError = "OCR error: ${e.message}"
             null
         }
+    }
+
+    private fun runOcrPass(
+        api: TessBaseAPI,
+        source: Bitmap,
+        isUpsideDown: Boolean
+    ): ClassificationResult {
+        val prepared = toHighContrastGrayscale(source)
+        api.setImage(prepared)
+        val raw = api.utF8Text ?: ""
+
+        val boxes = mutableListOf<DetectedTextBox>()
+        val w = source.width.toFloat()
+        val h = source.height.toFloat()
+
+        // Собираем координаты всех распознанных слов для отрисовки рамок на экране
+        val iterator = api.resultIterator
+        if (iterator != null) {
+            iterator.begin()
+            do {
+                val word = iterator.getUTF8Text(TessBaseAPI.PageIteratorLevel.RIL_WORD)
+                    ?.uppercase()
+                    ?.replace('Ё', 'Е')
+                    ?.replace(Regex("[^А-Я0-9]"), "")
+                    ?.trim() ?: ""
+
+                val rect = iterator.getBoundingRect(TessBaseAPI.PageIteratorLevel.RIL_WORD)
+                if (word.isNotEmpty() && rect != null) {
+                    val mappedRect = if (isUpsideDown) {
+                        // Переводим координаты перевёрнутого кадра обратно в нормальные координаты экрана
+                        RectF(
+                            w - rect.right.toFloat(),
+                            h - rect.bottom.toFloat(),
+                            w - rect.left.toFloat(),
+                            h - rect.top.toFloat()
+                        )
+                    } else {
+                        RectF(rect)
+                    }
+                    boxes.add(
+                        DetectedTextBox(
+                            rect = mappedRect,
+                            text = word,
+                            isMatchedKeyword = isBanknoteToken(word)
+                        )
+                    )
+                }
+            } while (iterator.next(TessBaseAPI.PageIteratorLevel.RIL_WORD))
+            iterator.delete()
+        }
+
+        if (prepared !== source) {
+            prepared.recycle()
+        }
+
+        val cleaned = raw.uppercase()
+            .replace('Ё', 'Е')
+            .replace(Regex("[^А-Я0-9\\s]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+
+        val detectedLabel = matchBanknoteStrict(cleaned)
+        return if (detectedLabel != null) {
+            ClassificationResult(detectedLabel, 0.98f, cleaned, boxes, source.width, source.height)
+        } else {
+            ClassificationResult("background", 0.1f, cleaned, boxes, source.width, source.height)
+        }
+    }
+
+    private fun isBanknoteToken(word: String): Boolean {
+        val keywords = listOf(
+            "БИЛЕТ", "БАНК", "РОССИ", "РУБЛ", "ТЫС", "ПЯТЬ", "ДВЕ", "ОДНА",
+            "ПЯТЬСОТ", "ДВЕСТИ", "СТО", "ПЯТЬДЕСЯТ", "ДЕСЯТЬ", "ЗАКОН", "ПОДДЕЛ",
+            "5000", "2000", "1000", "500", "200", "100", "50", "10", "5"
+        )
+        return keywords.any { word.contains(it) }
+    }
+
+    private fun rotate180(src: Bitmap): Bitmap {
+        val matrix = Matrix().apply { postRotate(180f) }
+        return Bitmap.createBitmap(src, 0, 0, src.width, src.height, matrix, true)
     }
 
     private fun toHighContrastGrayscale(src: Bitmap): Bitmap {
@@ -109,7 +204,6 @@ class MoneyClassifier(context: Context) {
     private fun matchBanknoteStrict(text: String): String? {
         if (text.length < 4) return null
 
-        // 1. Стоп-слова: если в кадре ценник, чек или этикетка — сразу отбрасываем
         val antiBanknoteWords = listOf(
             "ЦЕНА", "АКЦИЯ", "СКИДКА", "ИТОГО", "СУММА", "ЧЕК", "КАССА",
             "АРТИКУЛ", "МАССА", "СОСТАВ", "ГОДЕН", "ДАТА", "ТЕЛ", "ИНН"
@@ -118,7 +212,6 @@ class MoneyClassifier(context: Context) {
             return null
         }
 
-        // 2. Строгие маркеры подлинной российской банкноты (их не бывает на ценниках)
         val hasBankMarker =
             text.contains("БИЛЕТ") ||
             text.contains("БАНКА") ||
@@ -129,7 +222,6 @@ class MoneyClassifier(context: Context) {
 
         val hasRublesWord = text.contains("РУБЛ")
 
-        // 3. Поиск номинала словами (с учётом возможных потертых букв на краях)
         val wordLabel = when {
             text.contains("ПЯТЬ ТЫС") -> "banknote_5000"
             text.contains("ДВЕ ТЫС") -> "banknote_2000"
@@ -143,7 +235,6 @@ class MoneyClassifier(context: Context) {
             else -> null
         }
 
-        // 4. Поиск номинала цифрами
         val numbers = Regex("\\b(5000|2000|1000|500|200|100|50|10|5)\\b")
             .findAll(text)
             .map { it.value }
@@ -162,29 +253,8 @@ class MoneyClassifier(context: Context) {
             else -> null
         }
 
-        // Правила допуска (проходит только реальная купюра):
-        // Правило 1: Слово и цифра совпали (например, «ДВЕ ТЫСЯЧИ» и «2000») — безошибочно
         if (wordLabel != null && digitLabel != null && wordLabel == digitLabel) {
             return wordLabel
         }
 
-        // Правило 2: Если слово и цифра спорят (например, край нуля обрезан: «ПЯТЬ ТЫСЯЧ» и «500») — верим слову
-        if (wordLabel != null && (hasBankMarker || hasRublesWord || wordLabel.endsWith("000") || wordLabel == "banknote_500" || wordLabel == "banknote_200" || wordLabel == "banknote_50")) {
-            return wordLabel
-        }
-
-        // Правило 3: Голая цифра срабатывает ТОЛЬКО если рядом есть строгий маркер Банка России («БИЛЕТ», «БАНКА», «РОССИИ», «ЗАКОНОМ»)
-        if (digitLabel != null && hasBankMarker) {
-            return digitLabel
-        }
-
-        return null
-    }
-
-    fun close() {
-        try {
-            tessApi?.recycle()
-        } catch (_: Throwable) {}
-        tessApi = null
-    }
-}
+        if (wordLabel != null && (hasBankMarker || hasRublesWord || wordLabel.endsWith("000") || wordLabel == "
