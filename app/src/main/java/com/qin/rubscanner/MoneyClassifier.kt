@@ -2,14 +2,11 @@ package com.qin.rubscanner
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.Color
 import android.graphics.Matrix
-import android.graphics.Rect
 import android.graphics.RectF
 import com.googlecode.tesseract.android.TessBaseAPI
 import java.io.File
 import java.io.FileOutputStream
-import kotlin.math.abs
 
 data class DetectedTextBox(
     val rect: RectF,
@@ -53,6 +50,7 @@ class MoneyClassifier(context: Context) {
             val api = TessBaseAPI()
             val ok = api.init(dataDir.absolutePath, "rus")
             if (ok) {
+                // PSM_SPARSE_TEXT лучше находит разрозненные цифры и надписи даже на части купюры
                 api.pageSegMode = TessBaseAPI.PageSegMode.PSM_SPARSE_TEXT
                 api.setVariable(
                     TessBaseAPI.VAR_CHAR_WHITELIST,
@@ -73,48 +71,28 @@ class MoneyClassifier(context: Context) {
         val api = tessApi ?: return null
 
         return try {
-            // 1. Уменьшаем кадр до ~960px по длинной стороне для быстрой и чёткой работы
+            // Оптимальный размер ~960px по длинной стороне: крупные и средние цифры читаются стабильно
             val workBitmap = downscaleBitmap(bitmap, 960)
             val w = workBitmap.width
             val h = workBitmap.height
 
-            // 2. Ищем главную рамку — область самой купюры в руке / на фоне
-            val banknoteRegion = detectBanknoteRegion(workBitmap)
-            val banknoteRectF = RectF(banknoteRegion)
-
-            // Вырезаем саму купюру, чтобы рука и фон не мешали чтению
-            val cropped = Bitmap.createBitmap(
-                workBitmap,
-                banknoteRegion.left,
-                banknoteRegion.top,
-                banknoteRegion.width().coerceAtLeast(10),
-                banknoteRegion.height().coerceAtLeast(10)
-            )
-
-            // 3. Читаем ТОЛЬКО крупные цифры и крупный текст внутри купюры (0°, 180°, 90°, 270°)
             val angles = intArrayOf(0, 180, 90, 270)
             var bestFallback: ClassificationResult? = null
 
             for (angle in angles) {
-                val oriented = if (angle == 0) cropped else rotateBitmap(cropped, angle)
-                val pass = runLargeTextPass(
+                val oriented = if (angle == 0) workBitmap else rotateBitmap(workBitmap, angle)
+                val pass = runTextPass(
                     api = api,
                     source = oriented,
                     angle = angle,
-                    offsetLeft = banknoteRegion.left.toFloat(),
-                    offsetTop = banknoteRegion.top.toFloat(),
-                    cropW = cropped.width.toFloat(),
-                    cropH = cropped.height.toFloat(),
-                    banknoteRect = banknoteRectF,
                     fullWidth = w,
                     fullHeight = h
                 )
-                if (oriented !== cropped) {
+                if (oriented !== workBitmap) {
                     oriented.recycle()
                 }
 
                 if (pass.label != "background") {
-                    cropped.recycle()
                     if (workBitmap !== bitmap) workBitmap.recycle()
                     return pass
                 }
@@ -124,7 +102,6 @@ class MoneyClassifier(context: Context) {
                 }
             }
 
-            cropped.recycle()
             if (workBitmap !== bitmap) workBitmap.recycle()
             bestFallback
         } catch (e: Throwable) {
@@ -133,106 +110,24 @@ class MoneyClassifier(context: Context) {
         }
     }
 
-    /**
-     * Поиск прямоугольной области купюры (главной рамки) по градиентам и цветовой насыщенности,
-     * отсекающей однотонный фон или руку по краям.
-     */
-    private fun detectBanknoteRegion(bmp: Bitmap): Rect {
-        val w = bmp.width
-        val h = bmp.height
-        val step = 6
-
-        val rowEnergy = FloatArray(h)
-        val colEnergy = FloatArray(w)
-        var totalEnergy = 0f
-        var sampleCount = 0
-
-        for (y in step until (h - step) step step) {
-            for (x in step until (w - step) step step) {
-                val c = bmp.getPixel(x, y)
-                val cRight = bmp.getPixel(x + step, y)
-                val cDown = bmp.getPixel(x, y + step)
-
-                val lum = (Color.red(c) * 3 + Color.green(c) * 6 + Color.blue(c)) / 10
-                val lumR = (Color.red(cRight) * 3 + Color.green(cRight) * 6 + Color.blue(cRight)) / 10
-                val lumD = (Color.red(cDown) * 3 + Color.green(cDown) * 6 + Color.blue(cDown)) / 10
-
-                // Высокая плотность мелких штрихов и контраста характерна для печатного рисунка купюры
-                val edge = (abs(lum - lumR) + abs(lum - lumD)).toFloat()
-                rowEnergy[y] += edge
-                colEnergy[x] += edge
-                totalEnergy += edge
-                sampleCount++
-            }
-        }
-
-        if (sampleCount == 0 || totalEnergy <= 0f) {
-            return fallbackCenterRect(w, h)
-        }
-
-        val avgRow = (totalEnergy / (h / step.toFloat())) * 0.72f
-        val avgCol = (totalEnergy / (w / step.toFloat())) * 0.72f
-
-        var top = 0
-        while (top < h - step && rowEnergy[top] < avgRow) top += step
-
-        var bottom = h - 1
-        while (bottom > top + step && rowEnergy[bottom] < avgRow) bottom -= step
-
-        var left = 0
-        while (left < w - step && colEnergy[left] < avgCol) left += step
-
-        var right = w - 1
-        while (right > left + step && colEnergy[right] < avgCol) right -= step
-
-        // Добавляем небольшой отступ наружу (4%), чтобы цифры у самого края купюры не обрезались
-        val padX = (w * 0.04f).toInt()
-        val padY = (h * 0.04f).toInt()
-        left = (left - padX).coerceIn(0, w - 1)
-        right = (right + padX).coerceIn(left + 1, w)
-        top = (top - padY).coerceIn(0, h - 1)
-        bottom = (bottom + padY).coerceIn(top + 1, h)
-
-        val rectW = right - left
-        val rectH = bottom - top
-
-        // Если найденная область слишком маленькая или заняла вообще весь экран без границ — берём центральную зону
-        if (rectW < w * 0.30f || rectH < h * 0.25f) {
-            return fallbackCenterRect(w, h)
-        }
-
-        return Rect(left, top, right, bottom)
-    }
-
-    private fun fallbackCenterRect(w: Int, h: Int): Rect {
-        val marginX = (w * 0.07f).toInt()
-        val marginY = (h * 0.12f).toInt()
-        return Rect(marginX, marginY, w - marginX, h - marginY)
-    }
-
-    private fun runLargeTextPass(
+    private fun runTextPass(
         api: TessBaseAPI,
         source: Bitmap,
         angle: Int,
-        offsetLeft: Float,
-        offsetTop: Float,
-        cropW: Float,
-        cropH: Float,
-        banknoteRect: RectF,
         fullWidth: Int,
         fullHeight: Int
     ): ClassificationResult {
         api.setImage(source)
 
         val boxes = mutableListOf<DetectedTextBox>()
-        val largeTokens = mutableListOf<String>()
+        val validTokens = mutableListOf<String>()
         val rotW = source.width.toFloat()
         val rotH = source.height.toFloat()
 
-        // Фильтр ТОЛЬКО крупных символов:
-        // высота знака должна быть не меньше 4.5% от меньшей стороны купюры (отсекаем весь мелкий шрифт)
-        val minLargeHeight = minOf(cropW, cropH) * 0.045f
-        val maxLargeHeight = maxOf(cropW, cropH) * 0.55f
+        // Порог 2.2% от меньшей стороны (~16 px на 960x720):
+        // отсекает только микротекст, при этом ловит и номинал, и надписи купюры с 20-25 см
+        val minHeight = minOf(fullWidth, fullHeight) * 0.022f
+        val maxHeight = maxOf(fullWidth, fullHeight) * 0.55f
 
         val iterator = api.resultIterator
         if (iterator != null) {
@@ -247,18 +142,12 @@ class MoneyClassifier(context: Context) {
                 val rect = iterator.getBoundingRect(TessBaseAPI.PageIteratorLevel.RIL_WORD)
                 if (word.isNotEmpty() && rect != null) {
                     val hPx = rect.height().toFloat()
-                    if (hPx in minLargeHeight..maxLargeHeight) {
-                        val inCrop = mapRectBack(RectF(rect), angle, rotW, rotH)
-                        val inFullFrame = RectF(
-                            inCrop.left + offsetLeft,
-                            inCrop.top + offsetTop,
-                            inCrop.right + offsetLeft,
-                            inCrop.bottom + offsetTop
-                        )
-                        largeTokens.add(word)
+                    if (hPx in minHeight..maxHeight) {
+                        val mappedRect = mapRectBack(RectF(rect), angle, rotW, rotH)
+                        validTokens.add(word)
                         boxes.add(
                             DetectedTextBox(
-                                rect = inFullFrame,
+                                rect = mappedRect,
                                 text = word,
                                 isMatchedKeyword = isBanknoteToken(word)
                             )
@@ -269,13 +158,13 @@ class MoneyClassifier(context: Context) {
             iterator.delete()
         }
 
-        val cleaned = largeTokens.joinToString(" ")
-        val detectedLabel = matchBanknoteLargeOnly(cleaned)
+        val cleaned = validTokens.joinToString(" ")
+        val detectedLabel = matchBanknoteFromPartOrFull(cleaned)
 
         return if (detectedLabel != null) {
-            ClassificationResult(detectedLabel, 0.96f, cleaned, banknoteRect, boxes, fullWidth, fullHeight)
+            ClassificationResult(detectedLabel, 0.96f, cleaned, null, boxes, fullWidth, fullHeight)
         } else {
-            ClassificationResult("background", 0.1f, cleaned, banknoteRect, boxes, fullWidth, fullHeight)
+            ClassificationResult("background", 0.1f, cleaned, null, boxes, fullWidth, fullHeight)
         }
     }
 
@@ -311,7 +200,7 @@ class MoneyClassifier(context: Context) {
         return Bitmap.createBitmap(src, 0, 0, src.width, src.height, matrix, true)
     }
 
-    private fun matchBanknoteLargeOnly(text: String): String? {
+    private fun matchBanknoteFromPartOrFull(text: String): String? {
         if (text.length < 2) return null
 
         val antiBanknoteWords = listOf(
@@ -336,7 +225,9 @@ class MoneyClassifier(context: Context) {
             lettersNormalized.contains("БИЛЕТ") ||
             lettersNormalized.contains("БАНК") ||
             lettersNormalized.contains("РОССИ") ||
-            lettersNormalized.contains("РУБЛ")
+            lettersNormalized.contains("РУБЛ") ||
+            lettersNormalized.contains("ПОДДЕЛ") ||
+            lettersNormalized.contains("ЗАКОН")
 
         val wordLabel = when {
             lettersNormalized.contains("ПЯТЬ ТЫС") || lettersNormalized.contains("ПЯТЬТЫС") -> "banknote_5000"
@@ -369,22 +260,19 @@ class MoneyClassifier(context: Context) {
             else -> null
         }
 
-        // 1. Крупное слово номинала + крупная цифра совпали
+        // 1. Совпали и слово, и цифра
         if (wordLabel != null && digitLabel != null && wordLabel == digitLabel) {
             return wordLabel
         }
 
-        // 2. Уникальное крупное слово номинала прописью («ПЯТЬСОТ», «ДВЕ ТЫСЯЧИ», «ПЯТЬ ТЫСЯЧ» и т.д.)
+        // 2. Уникальное слово номинала прописью («ПЯТЬСОТ», «ДВЕ ТЫСЯЧИ», «ПЯТЬ ТЫСЯЧ» и т.д.)
         if (wordLabel != null && wordLabel != "banknote_5") {
             return wordLabel
         }
 
-        // 3. Крупная цифра номинала внутри главной рамки купюры
-        // (для многозначных 5000/2000/1000/500/200/100/50 внутри рамки купюры или при наличии маркера БАНК/РОССИИ/РУБЛЕЙ)
-        if (digitLabel != null) {
-            if (hasBankMarker || digitLabel != "banknote_5" && digitLabel != "banknote_10") {
-                return digitLabel
-            }
+        // 3. Цифра номинала + любое слово купюры («БАНКА», «РОССИИ», «БИЛЕТ», «РУБЛЕЙ»)
+        if (digitLabel != null && hasBankMarker) {
+            return digitLabel
         }
 
         return null
