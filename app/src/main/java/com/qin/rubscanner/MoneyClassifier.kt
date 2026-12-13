@@ -15,8 +15,9 @@ class MoneyClassifier(context: Context) {
     private var interpreter: Interpreter? = null
     private var labels: List<String> = emptyList()
     private val inputSize = 224
+    var initError: String? = null
+        private set
 
-    // Без NormalizeOp, так как MobileNetV3Small обучен с include_preprocessing=True (0..255)
     private val imageProcessor = ImageProcessor.Builder()
         .add(ResizeOp(inputSize, inputSize, ResizeOp.ResizeMethod.BILINEAR))
         .build()
@@ -27,8 +28,8 @@ class MoneyClassifier(context: Context) {
             val options = Interpreter.Options().apply { setNumThreads(4) }
             interpreter = Interpreter(modelBuffer, options)
             labels = FileUtil.loadLabels(context, "labels.txt")
-        } catch (_: Exception) {
-            // Если модель не найдена в assets, вернет null -> "Номинал не распознан"
+        } catch (e: Exception) {
+            initError = "${e.javaClass.simpleName}: ${e.message}"
         }
     }
 
