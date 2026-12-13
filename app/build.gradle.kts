@@ -33,8 +33,14 @@ android {
 }
 
 dependencies {
-    implementation("androidx.core:core-ktx:1.10.1")
-    implementation("androidx.appcompat:appcompat:1.6.1")
+    // Основной движок TFLite (понимает FULLY_CONNECTED v12)
+    implementation 'org.tensorflow:tensorflow-lite:2.16.1'
+    
+    // Если в проекте используются эти модули — обновите их тоже, 
+    // иначе при сборке будет конфликт версий:
+    implementation 'org.tensorflow:tensorflow-lite-support:0.4.4'
+    // implementation 'org.tensorflow:tensorflow-lite-gpu:2.16.1'
+}
 
     // CameraX
     val cameraxVersion = "1.3.1"
