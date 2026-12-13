@@ -41,7 +41,7 @@ class MoneyClassifier(context: Context) {
                 .add(ResizeOp(inputSize, inputSize, ResizeOp.ResizeMethod.BILINEAR))
 
             if (inputDataType == DataType.FLOAT32) {
-                builder.add(NormalizeOp(0f, 255f))
+                builder.add(NormalizeOp(0f, 1f))
             }
             imageProcessor = builder.build()
 
