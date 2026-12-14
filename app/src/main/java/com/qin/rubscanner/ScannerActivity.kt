@@ -248,7 +248,7 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             val info = cam.cameraInfo
 
             // 1. Вспышку держим выключенной, чтобы не было бликов
-            control.enableTorch(false)
+            control.enableTorch(true)
 
             // 2. Мягкий сдвиг экспозиции в минус (~30% от нижнего предела), чтобы убрать пересвет бумаги
             val expState = info.exposureState
