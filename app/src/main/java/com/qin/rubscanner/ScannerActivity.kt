@@ -15,6 +15,7 @@ import android.os.Handler
 import android.os.Looper
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.util.Log
 import android.view.Gravity
 import android.view.KeyEvent
 import android.widget.FrameLayout
@@ -36,10 +37,11 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     companion object {
         const val ACTION_STOP_SCANNER = "com.qin.rubscanner.STOP_SCANNER"
+        const val ACTION_TRIGGER_SCAN = "com.qin.rubscanner.TRIGGER_SCAN"
+        private const val TAG_DIAG = "BANKNOTE_DIAG"
         private const val CONFIDENCE_THRESHOLD = 0.62f
         private const val REQUIRED_STABLE_FRAMES = 3
         private const val CYCLE_TIMEOUT_MS = 5000L
-        private const val COOLDOWN_AFTER_SPEAK_MS = 2300L
     }
 
     private lateinit var previewView: PreviewView
@@ -51,17 +53,21 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private var ttsReady = false
     private var isClosing = false
-    private var pauseAnalysisUntil = 0L
+
+    // Флаг активного цикла сканирования (после результата сбрасывается в false и ждёт нажатия ОК)
+    @Volatile
+    private var isScanningCycleActive = false
 
     private var lastCandidateLabel: String? = null
     private var stableFrameCount = 0
-    private var lastSpokenLabel: String? = null
     private var cycleStartTime = 0L
+    private var cycleNumber = 0
 
-    private val stopReceiver = object : BroadcastReceiver() {
+    private val commandReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == ACTION_STOP_SCANNER) {
-                closeScannerWithAnnouncement()
+            when (intent?.action) {
+                ACTION_STOP_SCANNER -> closeScannerWithAnnouncement()
+                ACTION_TRIGGER_SCAN -> startNewScanCycle(withBeep = true)
             }
         }
     }
@@ -90,25 +96,22 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         root.addView(statusText, params)
         setContentView(root)
 
-        val filter = IntentFilter(ACTION_STOP_SCANNER)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(stopReceiver, filter, RECEIVER_NOT_EXPORTED)
-        } else {
-            registerReceiver(stopReceiver, filter)
+        val filter = IntentFilter().apply {
+            addAction(ACTION_STOP_SCANNER)
+            addAction(ACTION_TRIGGER_SCAN)
         }
-
-        // Звуковой сигнал запуска приложения сразу при старте
-        playStartBeep()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(commandReceiver, filter, RECEIVER_NOT_EXPORTED)
+        } else {
+            registerReceiver(commandReceiver, filter)
+        }
 
         cameraExecutor = Executors.newSingleThreadExecutor()
         classifier = MoneyClassifier(this)
-        statusText.text = if (classifier.isReady()) {
-            "Наведите на купюру..."
-        } else {
-            "Ошибка модели: ${classifier.initError ?: "не загружена"}"
-        }
         tts = TextToSpeech(this, this)
 
+        // При самом первом запуске (удержание 3 сек) сразу стартуем первый цикл со звуковым сигналом
+        startNewScanCycle(withBeep = true)
         startCamera()
     }
 
@@ -116,28 +119,59 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         if (status == TextToSpeech.SUCCESS) {
             tts?.language = Locale("ru", "RU")
             ttsReady = true
-            if (!isClosing) {
-                speak("Наведите на купюру")
-            }
         }
     }
 
-    private fun playStartBeep() {
+    private fun playBeep(toneType: Int = ToneGenerator.TONE_PROP_BEEP2, durationMs: Int = 200) {
         try {
             val toneGen = ToneGenerator(AudioManager.STREAM_ACCESSIBILITY, 100)
-            toneGen.startTone(ToneGenerator.TONE_PROP_BEEP2, 220)
+            toneGen.startTone(toneType, durationMs)
         } catch (_: Exception) {}
     }
 
-    // Страховка на случай, если камера запущена из MainActivity без AccessibilityService
+    /**
+     * Запускает один цикл анализа до первого результата или таймаута.
+     */
+    private fun startNewScanCycle(withBeep: Boolean) {
+        if (isClosing) return
+
+        cycleNumber++
+        lastCandidateLabel = null
+        stableFrameCount = 0
+        cycleStartTime = System.currentTimeMillis()
+        isScanningCycleActive = true
+
+        Log.d(TAG_DIAG, "=== CYCLE #$cycleNumber STARTED ===")
+
+        if (withBeep) {
+            playBeep(ToneGenerator.TONE_PROP_BEEP2, 200)
+        }
+
+        statusText.text = if (classifier.isReady()) {
+            "Цикл #$cycleNumber: сканирую..."
+        } else {
+            "Ошибка модели: ${classifier.initError ?: "не загружена"}"
+        }
+    }
+
+    // Резервная обработка кнопок, если экран открыт напрямую из MainActivity (без AccessibilityService)
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         val code = event.keyCode
         if (code == KeyEvent.KEYCODE_VOLUME_UP || code == KeyEvent.KEYCODE_VOLUME_DOWN) {
             return super.dispatchKeyEvent(event)
         }
+
         if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 && !isClosing) {
-            KeyAccessibilityService.instance?.notifyScannerClosed()
-            closeScannerWithAnnouncement()
+            val isCenterKey = code == KeyEvent.KEYCODE_DPAD_CENTER ||
+                    code == KeyEvent.KEYCODE_ENTER ||
+                    code == KeyEvent.KEYCODE_NUMPAD_ENTER
+
+            if (isCenterKey) {
+                startNewScanCycle(withBeep = true)
+            } else {
+                KeyAccessibilityService.instance?.notifyScannerClosed()
+                closeScannerWithAnnouncement()
+            }
             return true
         }
         return super.dispatchKeyEvent(event)
@@ -169,8 +203,6 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     imageAnalyzer
                 )
                 camera?.cameraControl?.enableTorch(true)
-
-                cycleStartTime = System.currentTimeMillis()
             } catch (e: Exception) {
                 statusText.text = "Ошибка камеры: ${e.message}"
                 speak("Ошибка камеры")
@@ -180,16 +212,17 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private fun processFrame(imageProxy: ImageProxy) {
         try {
-            if (isClosing) return
+            // Если цикл завершён или приложение закрывается — кадры не анализируем, ждём нажатия ОК
+            if (isClosing || !isScanningCycleActive) return
 
             val now = System.currentTimeMillis()
-            if (now < pauseAnalysisUntil) return
-
             val rotation = imageProxy.imageInfo.rotationDegrees
             val rawBitmap = imageProxy.toBitmap()
 
             val bitmap = if (rotation != 0) rotateBitmap(rawBitmap, rotation) else rawBitmap
+            val t0 = System.currentTimeMillis()
             val prediction = classifier.classify(bitmap)
+            val inferMs = System.currentTimeMillis() - t0
 
             if (prediction == null) {
                 runOnUiThread {
@@ -200,15 +233,16 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
             val cleanLabel = prediction.label.trim().lowercase()
             val confPercent = (prediction.confidence * 100).toInt()
-            runOnUiThread {
-                if (!isClosing) {
-                    statusText.text = "$cleanLabel: $confPercent%"
-                }
-            }
 
-            if (cleanLabel == "background" && prediction.confidence >= 0.55f) {
-                lastSpokenLabel = null
-                stableFrameCount = 0
+            Log.d(
+                TAG_DIAG,
+                "cycle=#$cycleNumber | top1=$cleanLabel:$confPercent% | stable=$stableFrameCount/$REQUIRED_STABLE_FRAMES | ms=$inferMs"
+            )
+
+            runOnUiThread {
+                if (!isClosing && isScanningCycleActive) {
+                    statusText.text = "Цикл #$cycleNumber | $cleanLabel: $confPercent%"
+                }
             }
 
             val phrase = formatRussianNominal(cleanLabel)
@@ -220,15 +254,14 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     stableFrameCount = 1
                 }
 
-                if (stableFrameCount >= REQUIRED_STABLE_FRAMES && cleanLabel != lastSpokenLabel) {
-                    lastSpokenLabel = cleanLabel
-                    stableFrameCount = 0
-                    cycleStartTime = now
-                    pauseAnalysisUntil = now + COOLDOWN_AFTER_SPEAK_MS
+                if (stableFrameCount >= REQUIRED_STABLE_FRAMES) {
+                    // Останавливаем анализ до следующего нажатия центральной кнопки
+                    isScanningCycleActive = false
+                    Log.d(TAG_DIAG, "=== CYCLE #$cycleNumber RESULT: $phrase ($cleanLabel: $confPercent%) ===")
 
                     runOnUiThread {
                         if (!isClosing) {
-                            statusText.text = "Озвучено: $phrase"
+                            statusText.text = "Готово: $phrase ($confPercent%). Нажмите ОК для след. или любую кнопку для выхода"
                             speak(phrase)
                         }
                     }
@@ -239,14 +272,13 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             }
 
             if (now - cycleStartTime > CYCLE_TIMEOUT_MS) {
-                cycleStartTime = now
-                pauseAnalysisUntil = now + COOLDOWN_AFTER_SPEAK_MS
-                lastCandidateLabel = null
-                stableFrameCount = 0
+                // Таймаут — тоже останавливаем цикл и ждём нажатия ОК
+                isScanningCycleActive = false
+                Log.d(TAG_DIAG, "=== CYCLE #$cycleNumber TIMEOUT (last=$cleanLabel:$confPercent%) ===")
 
                 runOnUiThread {
                     if (!isClosing) {
-                        statusText.text = "Номинал не распознан (жду следующую...)"
+                        statusText.text = "Не распознано (последнее: $cleanLabel $confPercent%). ОК — повтор, др. кнопка — выход"
                         speak("Номинал не распознан")
                     }
                 }
@@ -273,7 +305,6 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             return null
         }
 
-        // Извлекаем номинал даже если в labels.txt есть пробелы, \r или опечатка bancnote_
         val withoutPrefix = clean
             .removePrefix("banknote_")
             .removePrefix("bancnote_")
@@ -303,6 +334,7 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private fun closeScannerWithAnnouncement() {
         if (isClosing) return
         isClosing = true
+        isScanningCycleActive = false
 
         try {
             camera?.cameraControl?.enableTorch(false)
@@ -339,7 +371,7 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     override fun onDestroy() {
         KeyAccessibilityService.instance?.notifyScannerClosed()
-        try { unregisterReceiver(stopReceiver) } catch (_: Exception) {}
+        try { unregisterReceiver(commandReceiver) } catch (_: Exception) {}
         try { camera?.cameraControl?.enableTorch(false) } catch (_: Exception) {}
         cameraExecutor.shutdown()
         classifier.close()
