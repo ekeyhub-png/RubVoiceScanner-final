@@ -17,7 +17,7 @@ data class ClassificationResult(
     val label: String,
     val confidence: Float,
     val top3: List<TopPrediction> = emptyList(),
-    val inferenceMs: Long = 0
+    val inferenceMs: Long = 0L
 )
 
 class MoneyClassifier(context: Context) {
@@ -75,26 +75,23 @@ class MoneyClassifier(context: Context) {
             val outputArray = Array(1) { FloatArray(labels.size) }
             tflite.run(tensorImage.buffer, outputArray)
 
-            val endTime = SystemClock.elapsedRealtime()
-            val inferenceMs = endTime - startTime
-
+            val inferenceMs = SystemClock.elapsedRealtime() - startTime
             val scores = outputArray[0]
 
-            // Собираем все индексы с оценками и сортируем по убыванию confidence
-            val indexed = scores.indices.map { i to scores[i] }
-                .sortedByDescending { it.second }
-
-            val top3 = indexed.take(3).map { (idx, conf) ->
-                val lbl = if (idx in labels.indices) labels[idx] else "unknown"
-                TopPrediction(lbl, conf)
+            val predictions = ArrayList<TopPrediction>(scores.size)
+            for (index in scores.indices) {
+                val lbl = if (index in labels.indices) labels[index] else "unknown"
+                predictions.add(TopPrediction(lbl, scores[index]))
             }
+            predictions.sortByDescending { pred -> pred.confidence }
 
-            val top1 = top3.firstOrNull() ?: return null
+            val top3List = predictions.take(3)
+            val top1 = top3List.firstOrNull() ?: return null
 
             ClassificationResult(
                 label = top1.label,
                 confidence = top1.confidence,
-                top3 = top3,
+                top3 = top3List,
                 inferenceMs = inferenceMs
             )
         } catch (e: Throwable) {
