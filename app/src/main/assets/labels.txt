@@ -1,10 +1,13 @@
 background
 banknote_10
-banknote_100
-banknote_1000
+banknote_1000_1997
+banknote_1000_2025
+banknote_100_1997
+banknote_100_2022
 banknote_200
 banknote_2000
 banknote_5
 banknote_50
 banknote_500
-banknote_5000
+banknote_5000_1997
+banknote_5000_2023
