@@ -6,10 +6,15 @@ import android.content.Intent
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityManager
 
 class KeyAccessibilityService : AccessibilityService() {
 
@@ -36,6 +41,8 @@ class KeyAccessibilityService : AccessibilityService() {
     private val triggerScannerRunnable = Runnable {
         if (isKeyDown && !isScannerActive) {
             awaitingReleaseAfterStart = true
+            vibrateShort()
+            announceStartViaTalkBack()
             activateScanner()
         }
     }
@@ -128,6 +135,39 @@ class KeyAccessibilityService : AccessibilityService() {
         awaitingReleaseAfterStart = false
         sendBroadcast(Intent(ScannerActivity.ACTION_STOP_SCANNER))
         resumeBackgroundMedia()
+    }
+
+    private fun vibrateShort() {
+        try {
+            val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val vm = getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager
+                vm.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                vibrator.vibrate(VibrationEffect.createOneShot(120, VibrationEffect.DEFAULT_AMPLITUDE))
+            } else {
+                @Suppress("DEPRECATION")
+                vibrator.vibrate(120)
+            }
+        } catch (_: Exception) {}
+    }
+
+    @Suppress("DEPRECATION")
+    private fun announceStartViaTalkBack() {
+        try {
+            val am = getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
+            if (am != null && am.isEnabled) {
+                val event = AccessibilityEvent.obtain(AccessibilityEvent.TYPE_ANNOUNCEMENT).apply {
+                    packageName = packageName
+                    className = javaClass.name
+                    text.add("Запуск сканера купюр")
+                }
+                am.sendAccessibilityEvent(event)
+            }
+        } catch (_: Exception) {}
     }
 
     private fun pauseBackgroundMedia() {
