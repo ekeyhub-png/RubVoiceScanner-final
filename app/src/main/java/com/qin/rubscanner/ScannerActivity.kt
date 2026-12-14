@@ -24,9 +24,11 @@ import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
+import androidx.camera.core.SurfaceOrientedMeteringPointFactory
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
@@ -36,6 +38,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
@@ -167,6 +170,9 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         cycleStartTime = System.currentTimeMillis()
         isScanningCycleActive = true
 
+        // Обновляем замер экспозиции и фокус по центру под новую купюру
+        triggerCenterMetering()
+
         Log.d(TAG_DIAG, "=== CYCLE #$cycleNumber STARTED ===")
 
         if (withBeep) {
@@ -227,12 +233,52 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     preview,
                     imageAnalyzer
                 )
-                camera?.cameraControl?.enableTorch(true)
+                configureAntiGlareExposure()
             } catch (e: Exception) {
                 statusText.text = "Ошибка камеры: ${e.message}"
                 speak("Ошибка камеры")
             }
         }, ContextCompat.getMainExecutor(this))
+    }
+
+    private fun configureAntiGlareExposure() {
+        val cam = camera ?: return
+        try {
+            val control = cam.cameraControl
+            val info = cam.cameraInfo
+
+            // 1. Вспышку держим выключенной, чтобы не было бликов
+            control.enableTorch(false)
+
+            // 2. Мягкий сдвиг экспозиции в минус (~30% от нижнего предела), чтобы убрать пересвет бумаги
+            val expState = info.exposureState
+            if (expState.isExposureCompensationSupported) {
+                val range = expState.exposureCompensationRange
+                val targetIndex = (range.lower * 0.3f).toInt().coerceIn(range.lower, 0)
+                control.setExposureCompensationIndex(targetIndex)
+            }
+
+            // 3. Замер экспозиции и автофокус по центру кадра
+            triggerCenterMetering()
+        } catch (e: Exception) {
+            Log.w(TAG_DIAG, "Не удалось настроить экспозицию: ${e.message}")
+        }
+    }
+
+    private fun triggerCenterMetering() {
+        val control = camera?.cameraControl ?: return
+        try {
+            val factory = SurfaceOrientedMeteringPointFactory(1.0f, 1.0f)
+            val centerPoint = factory.createPoint(0.5f, 0.5f)
+            val action = FocusMeteringAction.Builder(
+                centerPoint,
+                FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
+            )
+                .setAutoCancelDuration(3, TimeUnit.SECONDS)
+                .build()
+
+            control.startFocusAndMetering(action)
+        } catch (_: Exception) {}
     }
 
     private fun processFrame(imageProxy: ImageProxy) {
