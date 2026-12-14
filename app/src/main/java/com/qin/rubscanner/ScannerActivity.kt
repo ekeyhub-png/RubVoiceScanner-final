@@ -11,8 +11,12 @@ import android.media.AudioManager
 import android.media.ToneGenerator
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.view.Gravity
+import android.view.KeyEvent
 import android.widget.FrameLayout
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
@@ -57,8 +61,7 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private val stopReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == ACTION_STOP_SCANNER) {
-                isClosing = true
-                finishWithDelay()
+                closeScannerWithAnnouncement()
             }
         }
     }
@@ -94,6 +97,9 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             registerReceiver(stopReceiver, filter)
         }
 
+        // Звуковой сигнал запуска приложения сразу при старте
+        playStartBeep()
+
         cameraExecutor = Executors.newSingleThreadExecutor()
         classifier = MoneyClassifier(this)
         statusText.text = if (classifier.isReady()) {
@@ -110,15 +116,31 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         if (status == TextToSpeech.SUCCESS) {
             tts?.language = Locale("ru", "RU")
             ttsReady = true
-            speak("Наведите на купюру")
+            if (!isClosing) {
+                speak("Наведите на купюру")
+            }
         }
     }
 
-    private fun playReadyBeep() {
+    private fun playStartBeep() {
         try {
             val toneGen = ToneGenerator(AudioManager.STREAM_ACCESSIBILITY, 100)
-            toneGen.startTone(ToneGenerator.TONE_PROP_BEEP, 180)
+            toneGen.startTone(ToneGenerator.TONE_PROP_BEEP2, 220)
         } catch (_: Exception) {}
+    }
+
+    // Страховка на случай, если камера запущена из MainActivity без AccessibilityService
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val code = event.keyCode
+        if (code == KeyEvent.KEYCODE_VOLUME_UP || code == KeyEvent.KEYCODE_VOLUME_DOWN) {
+            return super.dispatchKeyEvent(event)
+        }
+        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 && !isClosing) {
+            KeyAccessibilityService.instance?.notifyScannerClosed()
+            closeScannerWithAnnouncement()
+            return true
+        }
+        return super.dispatchKeyEvent(event)
     }
 
     private fun startCamera() {
@@ -149,7 +171,6 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 camera?.cameraControl?.enableTorch(true)
 
                 cycleStartTime = System.currentTimeMillis()
-                playReadyBeep()
             } catch (e: Exception) {
                 statusText.text = "Ошибка камеры: ${e.message}"
                 speak("Ошибка камеры")
@@ -177,34 +198,39 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 return
             }
 
+            val cleanLabel = prediction.label.trim().lowercase()
             val confPercent = (prediction.confidence * 100).toInt()
             runOnUiThread {
-                statusText.text = "${prediction.label}: $confPercent%"
+                if (!isClosing) {
+                    statusText.text = "$cleanLabel: $confPercent%"
+                }
             }
 
-            if (prediction.label == "background" && prediction.confidence >= 0.55f) {
+            if (cleanLabel == "background" && prediction.confidence >= 0.55f) {
                 lastSpokenLabel = null
                 stableFrameCount = 0
             }
 
-            if (prediction.label != "background" && prediction.confidence >= CONFIDENCE_THRESHOLD) {
-                if (prediction.label == lastCandidateLabel) {
+            val phrase = formatRussianNominal(cleanLabel)
+            if (phrase != null && prediction.confidence >= CONFIDENCE_THRESHOLD) {
+                if (cleanLabel == lastCandidateLabel) {
                     stableFrameCount++
                 } else {
-                    lastCandidateLabel = prediction.label
+                    lastCandidateLabel = cleanLabel
                     stableFrameCount = 1
                 }
 
-                if (stableFrameCount >= REQUIRED_STABLE_FRAMES && prediction.label != lastSpokenLabel) {
-                    val phrase = formatRussianNominal(prediction.label)
-                    lastSpokenLabel = prediction.label
+                if (stableFrameCount >= REQUIRED_STABLE_FRAMES && cleanLabel != lastSpokenLabel) {
+                    lastSpokenLabel = cleanLabel
                     stableFrameCount = 0
                     cycleStartTime = now
                     pauseAnalysisUntil = now + COOLDOWN_AFTER_SPEAK_MS
 
                     runOnUiThread {
-                        statusText.text = "Озвучено: $phrase"
-                        speak(phrase)
+                        if (!isClosing) {
+                            statusText.text = "Озвучено: $phrase"
+                            speak(phrase)
+                        }
                     }
                     return
                 }
@@ -219,13 +245,17 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 stableFrameCount = 0
 
                 runOnUiThread {
-                    statusText.text = "Номинал не распознан (жду следующую...)"
-                    speak("Номинал не распознан")
+                    if (!isClosing) {
+                        statusText.text = "Номинал не распознан (жду следующую...)"
+                        speak("Номинал не распознан")
+                    }
                 }
             }
         } catch (e: Throwable) {
             runOnUiThread {
-                statusText.text = "Сбой кадра: ${e.javaClass.simpleName}: ${e.message}"
+                if (!isClosing) {
+                    statusText.text = "Сбой кадра: ${e.javaClass.simpleName}: ${e.message}"
+                }
             }
         } finally {
             imageProxy.close()
@@ -237,35 +267,80 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         return Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, true)
     }
 
-    private fun formatRussianNominal(label: String): String {
-        return when (label) {
-            "banknote_5" -> "Купюра пять рублей"
-            "banknote_10" -> "Купюра десять рублей"
-            "banknote_50" -> "Купюра пятьдесят рублей"
-            "banknote_100" -> "Купюра сто рублей"
-            "banknote_200" -> "Купюра двести рублей"
-            "banknote_500" -> "Купюра пятьсот рублей"
-            "banknote_1000" -> "Купюра одна тысяча рублей"
-            "banknote_2000" -> "Купюра две тысячи рублей"
-            "banknote_5000" -> "Купюра пять тысяч рублей"
-            else -> "Номинал не распознан"
+    private fun formatRussianNominal(rawLabel: String): String? {
+        val clean = rawLabel.trim().lowercase()
+        if (clean.contains("background") || clean.contains("none") || clean.contains("empty")) {
+            return null
+        }
+
+        // Извлекаем номинал даже если в labels.txt есть пробелы, \r или опечатка bancnote_
+        val withoutPrefix = clean
+            .removePrefix("banknote_")
+            .removePrefix("bancnote_")
+            .trim()
+        val nominal = Regex("^(\\d+)").find(withoutPrefix)?.groupValues?.get(1)
+
+        return when (nominal) {
+            "5" -> "Купюра пять рублей"
+            "10" -> "Купюра десять рублей"
+            "50" -> "Купюра пятьдесят рублей"
+            "100" -> "Купюра сто рублей"
+            "200" -> "Купюра двести рублей"
+            "500" -> "Купюра пятьсот рублей"
+            "1000" -> "Купюра одна тысяча рублей"
+            "2000" -> "Купюра две тысячи рублей"
+            "5000" -> "Купюра пять тысяч рублей"
+            else -> null
         }
     }
 
     private fun speak(text: String) {
-        if (ttsReady) {
+        if (ttsReady && !isClosing) {
             tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "NOMINAL_UTTERANCE")
         }
     }
 
-    private fun finishWithDelay() {
-        camera?.cameraControl?.enableTorch(false)
-        previewView.postDelayed({ finish() }, 300)
+    private fun closeScannerWithAnnouncement() {
+        if (isClosing) return
+        isClosing = true
+
+        try {
+            camera?.cameraControl?.enableTorch(false)
+        } catch (_: Exception) {}
+
+        statusText.text = "Приложение закрыто"
+
+        var finished = false
+        val finishAction = {
+            if (!finished) {
+                finished = true
+                runOnUiThread { finish() }
+            }
+        }
+
+        if (ttsReady && tts != null) {
+            val exitId = "EXIT_UTTERANCE"
+            tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                override fun onStart(utteranceId: String?) {}
+                override fun onDone(utteranceId: String?) {
+                    if (utteranceId == exitId) finishAction()
+                }
+                @Deprecated("Deprecated in Java")
+                override fun onError(utteranceId: String?) {
+                    if (utteranceId == exitId) finishAction()
+                }
+            })
+            tts?.speak("Приложение закрыто", TextToSpeech.QUEUE_FLUSH, null, exitId)
+            Handler(Looper.getMainLooper()).postDelayed({ finishAction() }, 2200L)
+        } else {
+            Handler(Looper.getMainLooper()).postDelayed({ finishAction() }, 300L)
+        }
     }
 
     override fun onDestroy() {
+        KeyAccessibilityService.instance?.notifyScannerClosed()
         try { unregisterReceiver(stopReceiver) } catch (_: Exception) {}
-        camera?.cameraControl?.enableTorch(false)
+        try { camera?.cameraControl?.enableTorch(false) } catch (_: Exception) {}
         cameraExecutor.shutdown()
         classifier.close()
         tts?.stop()
