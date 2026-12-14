@@ -19,6 +19,9 @@ import android.speech.tts.UtteranceProgressListener
 import android.util.Log
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.View
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityManager
 import android.widget.FrameLayout
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
@@ -32,6 +35,7 @@ import androidx.camera.core.SurfaceOrientedMeteringPointFactory
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -90,14 +94,29 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        val root = FrameLayout(this)
-        previewView = PreviewView(this)
+        title = "Сканер купюр"
+
+        val root = FrameLayout(this).apply {
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+        }
+
+        previewView = PreviewView(this).apply {
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+
         statusText = TextView(this).apply {
             setTextColor(Color.YELLOW)
             setBackgroundColor(0x99000000.toInt())
-            textSize = 16f
-            setPadding(24, 16, 24, 16)
-            text = "Загрузка модели..."
+            textSize = 18f
+            setPadding(24, 20, 24, 20)
+            isFocusable = true
+            isFocusableInTouchMode = true
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            ViewCompat.setAccessibilityLiveRegion(
+                this,
+                ViewCompat.ACCESSIBILITY_LIVE_REGION_POLITE
+            )
+            text = "Загрузка модели"
         }
 
         val params = FrameLayout.LayoutParams(
@@ -127,15 +146,59 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
         initDiagCsv()
 
-        // Запускаем камеру в режиме ожидания без старта цикла распознавания
         isScanningCycleActive = false
-        statusText.text = if (classifier.isReady()) {
-            "Ожидание: нажмите ОК для сканирования"
+        val readyMessage = if (classifier.isReady()) {
+            "Сканер готов. Нажмите ОК для сканирования"
         } else {
             "Ошибка модели: ${classifier.initError ?: "не загружена"}"
         }
 
+        updateStatusForTalkBack(readyMessage, forceAnnounce = true)
+        statusText.requestFocus()
+
         startCamera()
+    }
+
+    private fun isTalkBackEnabled(): Boolean {
+        val am = getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
+        return am?.isEnabled == true && am.isTouchExplorationEnabled
+    }
+
+    private fun updateStatusForTalkBack(
+        visibleText: String,
+        spokenText: String = visibleText,
+        forceAnnounce: Boolean = false
+    ) {
+        statusText.text = visibleText
+        statusText.contentDescription = spokenText
+
+        if (isTalkBackEnabled()) {
+            if (forceAnnounce) {
+                announceViaTalkBack(spokenText)
+            }
+        } else if (forceAnnounce) {
+            speak(spokenText)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun announceViaTalkBack(message: String) {
+        if (message.isBlank()) return
+        try {
+            statusText.announceForAccessibility(message)
+        } catch (_: Exception) {
+            try {
+                val am = getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
+                if (am != null && am.isEnabled) {
+                    val event = AccessibilityEvent.obtain(AccessibilityEvent.TYPE_ANNOUNCEMENT).apply {
+                        packageName = packageName
+                        className = javaClass.name
+                        text.add(message)
+                    }
+                    am.sendAccessibilityEvent(event)
+                }
+            } catch (_: Exception) {}
+        }
     }
 
     private fun initDiagCsv() {
@@ -159,9 +222,9 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         if (status == TextToSpeech.SUCCESS) {
             tts?.language = Locale("ru", "RU")
             ttsReady = true
-            if (!initialAnnouncementDone && !isScanningCycleActive && !isClosing) {
+            if (!isTalkBackEnabled() && !initialAnnouncementDone && !isScanningCycleActive && !isClosing) {
                 initialAnnouncementDone = true
-                speak("Сканер готов")
+                speak("Сканер готов. Нажмите ОК для сканирования")
             }
         }
     }
@@ -191,10 +254,15 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             playBeep(ToneGenerator.TONE_PROP_BEEP2, 200)
         }
 
-        statusText.text = if (classifier.isReady()) {
-            "Цикл #$cycleNumber: сканирую..."
+        if (classifier.isReady()) {
+            updateStatusForTalkBack(
+                visibleText = "Сканирую...",
+                spokenText = "Сканирую",
+                forceAnnounce = true
+            )
         } else {
-            "Ошибка модели: ${classifier.initError ?: "не загружена"}"
+            val err = "Ошибка модели: ${classifier.initError ?: "не загружена"}"
+            updateStatusForTalkBack(err, err, forceAnnounce = true)
         }
     }
 
@@ -247,8 +315,8 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 )
                 configureAntiGlareExposure()
             } catch (e: Exception) {
-                statusText.text = "Ошибка камеры: ${e.message}"
-                speak("Ошибка камеры")
+                val msg = "Ошибка камеры: ${e.message}"
+                updateStatusForTalkBack(msg, "Ошибка камеры", forceAnnounce = true)
             }
         }, ContextCompat.getMainExecutor(this))
     }
@@ -259,7 +327,6 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             val control = cam.cameraControl
             val info = cam.cameraInfo
 
-            // Включаем вспышку (от пересвета страхуют замер по центру и минус по EV)
             control.enableTorch(true)
 
             val expState = info.exposureState
@@ -304,7 +371,8 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
             if (prediction == null) {
                 runOnUiThread {
-                    statusText.text = classifier.initError ?: "Ошибка инференса модели"
+                    val err = classifier.initError ?: "Ошибка инференса модели"
+                    statusText.text = err
                 }
                 return
             }
@@ -313,6 +381,40 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             val cleanLabel = prediction.label.trim().lowercase()
             val confPercent = (prediction.confidence * 100).toInt()
 
-            runOnUiThread {
-                if (!isClosing && isScanningCycleActive) {
-                    statusText.text = "Ци
+            val phrase = formatRussianNominal(cleanLabel)
+            var decision = "WAIT"
+
+            if (phrase != null && prediction.confidence >= CONFIDENCE_THRESHOLD) {
+                if (cleanLabel == lastCandidateLabel) {
+                    stableFrameCount++
+                } else {
+                    lastCandidateLabel = cleanLabel
+                    stableFrameCount = 1
+                }
+
+                if (stableFrameCount >= REQUIRED_STABLE_FRAMES) {
+                    decision = "SPEAK"
+                }
+            } else {
+                stableFrameCount = 0
+                if (cleanLabel == "background" && prediction.confidence >= 0.55f) {
+                    decision = "BG"
+                }
+            }
+
+            if (decision != "SPEAK" && (now - cycleStartTime > CYCLE_TIMEOUT_MS)) {
+                decision = "TIMEOUT"
+            }
+
+            val isFinalDecision = (decision == "SPEAK" || decision == "TIMEOUT")
+            val shouldLogDiag = isFinalDecision ||
+                (now - lastDiagLogTime >= DIAG_THROTTLE_MS) ||
+                (cleanLabel != lastLoggedTop1)
+
+            if (shouldLogDiag) {
+                lastDiagLogTime = now
+                lastLoggedTop1 = cleanLabel
+
+                val top1 = prediction.top3.getOrNull(0)
+                val top2 = prediction.top3.getOrNull(1)
+                val top3 = prediction.top3.getOrNull(2)
