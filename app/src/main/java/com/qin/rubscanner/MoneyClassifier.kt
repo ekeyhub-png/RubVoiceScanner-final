@@ -2,6 +2,7 @@ package com.qin.rubscanner
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.os.SystemClock
 import org.tensorflow.lite.DataType
 import org.tensorflow.lite.Interpreter
 import org.tensorflow.lite.support.common.FileUtil
@@ -10,7 +11,14 @@ import org.tensorflow.lite.support.image.ImageProcessor
 import org.tensorflow.lite.support.image.TensorImage
 import org.tensorflow.lite.support.image.ops.ResizeOp
 
-data class ClassificationResult(val label: String, val confidence: Float)
+data class TopPrediction(val label: String, val confidence: Float)
+
+data class ClassificationResult(
+    val label: String,
+    val confidence: Float,
+    val top3: List<TopPrediction> = emptyList(),
+    val inferenceMs: Long = 0
+)
 
 class MoneyClassifier(context: Context) {
 
@@ -58,6 +66,8 @@ class MoneyClassifier(context: Context) {
         if (labels.isEmpty()) return null
 
         return try {
+            val startTime = SystemClock.elapsedRealtime()
+
             var tensorImage = TensorImage(inputDataType)
             tensorImage.load(bitmap)
             tensorImage = imageProcessor.process(tensorImage)
@@ -65,19 +75,28 @@ class MoneyClassifier(context: Context) {
             val outputArray = Array(1) { FloatArray(labels.size) }
             tflite.run(tensorImage.buffer, outputArray)
 
+            val endTime = SystemClock.elapsedRealtime()
+            val inferenceMs = endTime - startTime
+
             val scores = outputArray[0]
-            var maxIdx = -1
-            var maxScore = 0f
-            for (i in scores.indices) {
-                if (scores[i] > maxScore) {
-                    maxScore = scores[i]
-                    maxIdx = i
-                }
+
+            // Собираем все индексы с оценками и сортируем по убыванию confidence
+            val indexed = scores.indices.map { i to scores[i] }
+                .sortedByDescending { it.second }
+
+            val top3 = indexed.take(3).map { (idx, conf) ->
+                val lbl = if (idx in labels.indices) labels[idx] else "unknown"
+                TopPrediction(lbl, conf)
             }
 
-            if (maxIdx in labels.indices) {
-                ClassificationResult(labels[maxIdx], maxScore)
-            } else null
+            val top1 = top3.firstOrNull() ?: return null
+
+            ClassificationResult(
+                label = top1.label,
+                confidence = top1.confidence,
+                top3 = top3,
+                inferenceMs = inferenceMs
+            )
         } catch (e: Throwable) {
             initError = "Run error: ${e.message}"
             null

@@ -15,6 +15,7 @@ import android.os.Handler
 import android.os.Looper
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.os.Environment
 import android.util.Log
 import android.view.Gravity
 import android.view.KeyEvent
@@ -29,19 +30,24 @@ import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     companion object {
         const val ACTION_STOP_SCANNER = "com.qin.rubscanner.STOP_SCANNER"
         const val ACTION_TRIGGER_SCAN = "com.qin.rubscanner.TRIGGER_SCAN"
-        private const val TAG_DIAG = "BANKNOTE_DIAG"
+        const val TAG_DIAG = "BANKNOTE_DIAG"
         private const val CONFIDENCE_THRESHOLD = 0.62f
         private const val REQUIRED_STABLE_FRAMES = 3
         private const val CYCLE_TIMEOUT_MS = 5000L
+        private const val DIAG_THROTTLE_MS = 500L // логируем не чаще раз в 500 мс или при смене top-кандидата
     }
 
     private lateinit var previewView: PreviewView
@@ -62,6 +68,12 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private var stableFrameCount = 0
     private var cycleStartTime = 0L
     private var cycleNumber = 0
+
+    // Диагностика
+    private var lastDiagLogTime = 0L
+    private var lastLoggedTop1: String? = null
+    private lateinit var diagCsvFile: File
+    private val diagCsvHeaderWritten = AtomicBoolean(false)
 
     private val commandReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -113,6 +125,23 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         // При самом первом запуске (удержание 3 сек) сразу стартуем первый цикл со звуковым сигналом
         startNewScanCycle(withBeep = true)
         startCamera()
+        initDiagCsv()
+    }
+
+    private fun initDiagCsv() {
+        try {
+            val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            if (!downloadsDir.exists()) downloadsDir.mkdirs()
+            val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
+            diagCsvFile = File(downloadsDir, "banknote_diag_$timestamp.csv")
+            if (!diagCsvFile.exists()) {
+                diagCsvFile.createNewFile()
+                diagCsvFile.appendText("ts,cycle,top1,top1_conf,top2,top2_conf,top3,top3_conf,stable,decision,inference_ms\n")
+            }
+            diagCsvHeaderWritten.set(true)
+        } catch (e: Exception) {
+            Log.w(TAG_DIAG, "Не удалось создать CSV для диагностики: ${e.message}")
+        }
     }
 
     override fun onInit(status: Int) {
@@ -220,9 +249,8 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             val rawBitmap = imageProxy.toBitmap()
 
             val bitmap = if (rotation != 0) rotateBitmap(rawBitmap, rotation) else rawBitmap
-            val t0 = System.currentTimeMillis()
             val prediction = classifier.classify(bitmap)
-            val inferMs = System.currentTimeMillis() - t0
+            val inferMs = prediction.inferenceMs
 
             if (prediction == null) {
                 runOnUiThread {
@@ -234,10 +262,58 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             val cleanLabel = prediction.label.trim().lowercase()
             val confPercent = (prediction.confidence * 100).toInt()
 
-            Log.d(
-                TAG_DIAG,
-                "cycle=#$cycleNumber | top1=$cleanLabel:$confPercent% | stable=$stableFrameCount/$REQUIRED_STABLE_FRAMES | ms=$inferMs"
-            )
+            // ---------- ДИАГНОСТИКА ----------
+            val top1Label = prediction.top3.firstOrNull()?.label ?: cleanLabel
+            val top1Conf = prediction.top3.firstOrNull()?.confidence ?: prediction.confidence
+            val top2 = prediction.top3.getOrNull(1)
+            val top3 = prediction.top3.getOrNull(2)
+            val top2Label = top2?.label ?: "-"
+            val top2Conf = top2?.confidence ?: 0f
+            val top3Label = top3?.label ?: "-"
+            val top3Conf = top3?.confidence ?: 0f
+
+            val decision: String
+            if (cleanLabel == "background" && prediction.confidence >= 0.55f) {
+                decision = "BG"
+            } else if (now - cycleStartTime > CYCLE_TIMEOUT_MS) {
+                decision = "TIMEOUT"
+            } else if (prediction.confidence >= CONFIDENCE_THRESHOLD && stableFrameCount >= REQUIRED_STABLE_FRAMES && cleanLabel != lastCandidateLabel) {
+                decision = "SPEAK"
+            } else {
+                decision = "WAIT"
+            }
+
+            val shouldLogDiag = (now - lastDiagLogTime >= DIAG_THROTTLE_MS) ||
+                (top1Label != lastLoggedTop1 && decision == "WAIT")
+
+            if (shouldLogDiag) {
+                lastDiagLogTime = now
+                lastLoggedTop1 = top1Label
+
+                val stableStr = if (cleanLabel == lastCandidateLabel) "$stableFrameCount/$REQUIRED_STABLE_FRAMES" else "0/$REQUIRED_STABLE_FRAMES"
+                val ts = SimpleDateFormat("HH:mm:ss.SSS", Locale.getDefault()).format(Date(now))
+
+                Log.d(TAG_DIAG, "$ts | top1=$top1Label:${"%.1f".format(top1Conf * 100)}% | " +
+                    "top2=$top2Label:${"%.1f".format(top2Conf * 100)}% | " +
+                    "top3=$top3Label:${"%.1f".format(top3Conf * 100)}% | " +
+                    "stable=$stableStr | decision=$decision | ms=$inferMs")
+
+                // Запись в CSV
+                appendDiagCsv(
+                    ts = ts,
+                    cycle = cycleNumber,
+                    top1 = top1Label,
+                    top1Conf = top1Conf,
+                    top2 = top2Label,
+                    top2Conf = top2Conf,
+                    top3 = top3Label,
+                    top3Conf = top3Conf,
+                    stable = stableStr,
+                    decision = decision,
+                    inferenceMs = inferMs
+                )
+            }
+            // ---------- КОНЕЦ ДИАГНОСТИКИ ----------
 
             runOnUiThread {
                 if (!isClosing && isScanningCycleActive) {
@@ -291,6 +367,27 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             }
         } finally {
             imageProxy.close()
+        }
+    }
+
+    private fun appendDiagCsv(
+        ts: String,
+        cycle: Int,
+        top1: String,
+        top1Conf: Float,
+        top2: String,
+        top2Conf: Float,
+        top3: String,
+        top3Conf: Float,
+        stable: String,
+        decision: String,
+        inferenceMs: Long
+    ) {
+        try {
+            val line = "$ts,$cycle,$top1,${"%.4f".format(top1Conf)},$top2,${"%.4f".format(top2Conf)},$top3,${"%.4f".format(top3Conf)},$stable,$decision,$inferenceMs\n"
+            diagCsvFile.appendText(line)
+        } catch (e: Exception) {
+            Log.w(TAG_DIAG, "Не удалось записать в CSV: ${e.message}")
         }
     }
 
