@@ -16,14 +16,14 @@ class KeyAccessibilityService : AccessibilityService() {
     private val handler = Handler(Looper.getMainLooper())
     private var isKeyDown = false
     private var isScannerActive = false
+    private var awaitingReleaseAfterStart = false
     private var wasMediaPlaying = false
 
     private lateinit var audioManager: AudioManager
     private var focusRequest: AudioFocusRequest? = null
 
     companion object {
-        // 1.2 секунды — срабатывает раньше, чем системный перехват Qin F22 Pro
-        private const val HOLD_DURATION_MS = 1200L
+        private const val HOLD_DURATION_MS = 3000L
         var instance: KeyAccessibilityService? = null
     }
 
@@ -35,40 +35,65 @@ class KeyAccessibilityService : AccessibilityService() {
 
     private val triggerScannerRunnable = Runnable {
         if (isKeyDown && !isScannerActive) {
+            awaitingReleaseAfterStart = true
             activateScanner()
         }
     }
 
     override fun onKeyEvent(event: KeyEvent): Boolean {
         val code = event.keyCode
-        val isTriggerKey = code == KeyEvent.KEYCODE_DPAD_CENTER ||
-                code == KeyEvent.KEYCODE_ENTER ||
-                code == KeyEvent.KEYCODE_NUMPAD_ENTER
+        val action = event.action
 
-        if (!isTriggerKey) {
+        // Не перехватываем регулировку громкости
+        if (code == KeyEvent.KEYCODE_VOLUME_UP || code == KeyEvent.KEYCODE_VOLUME_DOWN) {
             return super.onKeyEvent(event)
         }
 
-        when (event.action) {
-            KeyEvent.ACTION_DOWN -> {
-                if (!isKeyDown) {
-                    isKeyDown = true
-                    handler.postDelayed(triggerScannerRunnable, HOLD_DURATION_MS)
-                }
-                if (isScannerActive) return true
+        val isCenterKey = code == KeyEvent.KEYCODE_DPAD_CENTER ||
+                code == KeyEvent.KEYCODE_ENTER ||
+                code == KeyEvent.KEYCODE_NUMPAD_ENTER
+
+        // 1. Сканер ещё не запущен: ждём удержания центральной кнопки 3 секунды
+        if (!isScannerActive) {
+            if (!isCenterKey) {
+                return super.onKeyEvent(event)
             }
 
-            KeyEvent.ACTION_UP -> {
-                handler.removeCallbacks(triggerScannerRunnable)
-                isKeyDown = false
+            when (action) {
+                KeyEvent.ACTION_DOWN -> {
+                    if (!isKeyDown && event.repeatCount == 0) {
+                        isKeyDown = true
+                        handler.postDelayed(triggerScannerRunnable, HOLD_DURATION_MS)
+                    }
+                    // Не поглощаем одиночное нажатие заранее, если палец уже зажат — ждём
+                    return isKeyDown && event.repeatCount > 0
+                }
 
-                if (isScannerActive) {
-                    deactivateScanner()
-                    return true
+                KeyEvent.ACTION_UP -> {
+                    handler.removeCallbacks(triggerScannerRunnable)
+                    isKeyDown = false
+                    return false
                 }
             }
+            return super.onKeyEvent(event)
         }
-        return super.onKeyEvent(event)
+
+        // 2. Сканер только что запустился, палец ещё держит центральную кнопку — ждём отпускания
+        if (awaitingReleaseAfterStart) {
+            if (isCenterKey && action == KeyEvent.ACTION_UP) {
+                awaitingReleaseAfterStart = false
+                isKeyDown = false
+            }
+            return true
+        }
+
+        // 3. Сканер активно работает: нажатие ЛЮБОЙ кнопки закрывает приложение с озвучкой
+        if (action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+            deactivateScanner()
+            return true
+        }
+
+        return true
     }
 
     private fun activateScanner() {
@@ -78,15 +103,24 @@ class KeyAccessibilityService : AccessibilityService() {
         val intent = Intent(this, ScannerActivity::class.java).apply {
             addFlags(
                 Intent.FLAG_ACTIVITY_NEW_TASK or
-                Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP
             )
         }
         startActivity(intent)
     }
 
+    fun notifyScannerClosed() {
+        isScannerActive = false
+        isKeyDown = false
+        awaitingReleaseAfterStart = false
+        resumeBackgroundMedia()
+    }
+
     private fun deactivateScanner() {
         isScannerActive = false
+        isKeyDown = false
+        awaitingReleaseAfterStart = false
         sendBroadcast(Intent(ScannerActivity.ACTION_STOP_SCANNER))
         resumeBackgroundMedia()
     }
@@ -132,6 +166,7 @@ class KeyAccessibilityService : AccessibilityService() {
     override fun onInterrupt() {}
 
     override fun onDestroy() {
+        handler.removeCallbacks(triggerScannerRunnable)
         instance = null
         super.onDestroy()
     }
