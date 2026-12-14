@@ -53,7 +53,7 @@ class KeyAccessibilityService : AccessibilityService() {
                 code == KeyEvent.KEYCODE_ENTER ||
                 code == KeyEvent.KEYCODE_NUMPAD_ENTER
 
-        // 1. Сканер ещё не запущен: ждём удержания центральной кнопки 3 секунды
+        // 1. Сканер ещё не открыт: ждём удержания центральной кнопки 3 секунды
         if (!isScannerActive) {
             if (!isCenterKey) {
                 return super.onKeyEvent(event)
@@ -65,7 +65,6 @@ class KeyAccessibilityService : AccessibilityService() {
                         isKeyDown = true
                         handler.postDelayed(triggerScannerRunnable, HOLD_DURATION_MS)
                     }
-                    // Не поглощаем одиночное нажатие заранее, если палец уже зажат — ждём
                     return isKeyDown && event.repeatCount > 0
                 }
 
@@ -87,9 +86,15 @@ class KeyAccessibilityService : AccessibilityService() {
             return true
         }
 
-        // 3. Сканер активно работает: нажатие ЛЮБОЙ кнопки закрывает приложение с озвучкой
+        // 3. Сканер открыт:
+        //    - Центральная кнопка -> запускает новый цикл анализа купюры
+        //    - Любая другая кнопка -> закрывает приложение с озвучкой
         if (action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
-            deactivateScanner()
+            if (isCenterKey) {
+                sendBroadcast(Intent(ScannerActivity.ACTION_TRIGGER_SCAN))
+            } else {
+                deactivateScanner()
+            }
             return true
         }
 
