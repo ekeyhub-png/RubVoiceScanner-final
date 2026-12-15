@@ -16,7 +16,6 @@ import android.os.Handler
 import android.os.Looper
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
-import android.util.Log
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
@@ -32,6 +31,7 @@ import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
 import androidx.camera.core.SurfaceOrientedMeteringPointFactory
+import androidx.camera.core.TorchState
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
@@ -49,7 +49,6 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     companion object {
         const val ACTION_STOP_SCANNER = "com.qin.rubscanner.STOP_SCANNER"
         const val ACTION_TRIGGER_SCAN = "com.qin.rubscanner.TRIGGER_SCAN"
-        const val TAG_DIAG = "BANKNOTE_DIAG"
         private const val CONFIDENCE_THRESHOLD = 0.62f
         private const val REQUIRED_STABLE_FRAMES = 3
         private const val CYCLE_TIMEOUT_MS = 5000L
@@ -62,6 +61,7 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private lateinit var classifier: MoneyClassifier
     private var tts: TextToSpeech? = null
     private var camera: Camera? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     private var ttsReady = false
     private var isClosing = false
@@ -170,6 +170,7 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun initDiagCsv() {
+        if (!MainActivity.isDiagLoggingEnabled(this)) return
         try {
             val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
             if (!dir.exists()) dir.mkdirs()
@@ -200,6 +201,16 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         } catch (_: Exception) {}
     }
 
+    private fun ensureTorchEnabled() {
+        val cam = camera ?: return
+        if (isClosing) return
+        try {
+            if (cam.cameraInfo.hasFlashUnit() && cam.cameraInfo.torchState.value != TorchState.ON) {
+                cam.cameraControl.enableTorch(true)
+            }
+        } catch (_: Exception) {}
+    }
+
     private fun startNewScanCycle(withBeep: Boolean) {
         if (isClosing) return
         cycleNumber++
@@ -208,6 +219,8 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         lastLoggedTop1 = null
         cycleStartTime = System.currentTimeMillis()
         isScanningCycleActive = true
+
+        ensureTorchEnabled()
         triggerCenterMetering()
         if (withBeep) playBeep()
         if (classifier.isReady()) {
@@ -249,6 +262,10 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 provider.unbindAll()
                 camera = provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview, analyzer)
                 configureAntiGlareExposure()
+
+                // Повторное включение фонаря после прогрева сессии Camera2 на Qin F22 Pro
+                mainHandler.postDelayed({ ensureTorchEnabled() }, 350L)
+                mainHandler.postDelayed({ ensureTorchEnabled() }, 900L)
             } catch (e: Exception) {
                 updateStatusForTalkBack("Ошибка камеры: ${e.message}", "Ошибка камеры", forceAnnounce = true)
             }
@@ -304,7 +321,7 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             }
             if (decision != "SPEAK" && (now - cycleStartTime > CYCLE_TIMEOUT_MS)) decision = "TIMEOUT"
 
-            if (decision == "SPEAK" || decision == "TIMEOUT" || (now - lastDiagLogTime >= DIAG_THROTTLE_MS) || (cleanLabel != lastLoggedTop1)) {
+            if (diagCsvFile != null && (decision == "SPEAK" || decision == "TIMEOUT" || (now - lastDiagLogTime >= DIAG_THROTTLE_MS) || (cleanLabel != lastLoggedTop1))) {
                 lastDiagLogTime = now
                 lastLoggedTop1 = cleanLabel
                 val t1 = pred.top3.getOrNull(0)
@@ -376,6 +393,7 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         if (isClosing) return
         isClosing = true
         isScanningCycleActive = false
+        mainHandler.removeCallbacksAndMessages(null)
         try { camera?.cameraControl?.enableTorch(false) } catch (_: Exception) {}
         val exitPhrase = "Сканер купюр закрыт"
         statusText.text = exitPhrase
@@ -386,7 +404,7 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
         if (isTalkBackEnabled()) {
             announceViaTalkBack(exitPhrase)
-            Handler(Looper.getMainLooper()).postDelayed({ finishAction() }, 1600L)
+            mainHandler.postDelayed({ finishAction() }, 1600L)
         } else if (ttsReady && tts != null) {
             val exitId = "EXIT_UTTERANCE"
             tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
@@ -396,14 +414,15 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 override fun onError(id: String?) { if (id == exitId) finishAction() }
             })
             tts?.speak(exitPhrase, TextToSpeech.QUEUE_FLUSH, null, exitId)
-            Handler(Looper.getMainLooper()).postDelayed({ finishAction() }, 2200L)
+            mainHandler.postDelayed({ finishAction() }, 2200L)
         } else {
-            Handler(Looper.getMainLooper()).postDelayed({ finishAction() }, 300L)
+            mainHandler.postDelayed({ finishAction() }, 300L)
         }
     }
 
     override fun onDestroy() {
         KeyAccessibilityService.instance?.notifyScannerClosed()
+        mainHandler.removeCallbacksAndMessages(null)
         try { unregisterReceiver(commandReceiver) } catch (_: Exception) {}
         try { camera?.cameraControl?.enableTorch(false) } catch (_: Exception) {}
         cameraExecutor.shutdown()
