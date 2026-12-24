@@ -4,9 +4,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.graphics.Bitmap
 import android.graphics.Color
-import android.graphics.Matrix
 import android.media.AudioManager
 import android.media.ToneGenerator
 import android.os.Build
@@ -49,8 +47,12 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     companion object {
         const val ACTION_STOP_SCANNER = "com.qin.rubscanner.STOP_SCANNER"
         const val ACTION_TRIGGER_SCAN = "com.qin.rubscanner.TRIGGER_SCAN"
-        private const val CONFIDENCE_THRESHOLD = 0.62f
-        private const val REQUIRED_STABLE_FRAMES = 3
+        private const val CONFIDENT_THRESHOLD = 0.90f
+        private const val CONFIDENT_MARGIN = 0.15f
+        private const val POSSIBLE_THRESHOLD = 0.60f
+        private const val POSSIBLE_MARGIN = 0.10f
+        private const val EMA_ALPHA = 0.35f
+        private const val REQUIRED_STABLE_FRAMES = 5
         private const val CYCLE_TIMEOUT_MS = 5000L
         private const val DIAG_THROTTLE_MS = 500L
     }
@@ -59,6 +61,8 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private lateinit var statusText: TextView
     private lateinit var cameraExecutor: ExecutorService
     private lateinit var classifier: MoneyClassifier
+    private lateinit var frameSampler: FrameSampler
+    private var rgbInput = FloatArray(0)
     private var tts: TextToSpeech? = null
     private var camera: Camera? = null
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -70,6 +74,10 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     @Volatile
     private var isScanningCycleActive = false
 
+    @Volatile
+    private var smoothedScores: FloatArray? = null
+    private var bestCandidateLabel: String? = null
+    private var bestCandidateConfidence = 0f
     private var lastCandidateLabel: String? = null
     private var stableFrameCount = 0
     private var cycleStartTime = 0L
@@ -124,6 +132,8 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
         cameraExecutor = Executors.newSingleThreadExecutor()
         classifier = MoneyClassifier(this)
+        frameSampler = FrameSampler(classifier.inputSize)
+        if (classifier.isReady()) rgbInput = FloatArray(classifier.inputElements)
         tts = TextToSpeech(this, this)
         initDiagCsv()
 
@@ -174,9 +184,8 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         try {
             val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
             if (!dir.exists()) dir.mkdirs()
-            val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-            val file = File(dir, "banknote_diag_$ts.csv")
-            if (!file.exists()) {
+            val file = File(dir, "banknote_diag.csv")
+            if (!file.exists() || file.length() == 0L) {
                 file.createNewFile()
                 file.appendText("ts,cycle,top1,top1_conf,top2,top2_conf,top3,top3_conf,stable,decision,inference_ms\n")
             }
@@ -216,6 +225,9 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         cycleNumber++
         lastCandidateLabel = null
         stableFrameCount = 0
+        smoothedScores = null
+        bestCandidateLabel = null
+        bestCandidateConfidence = 0f
         lastLoggedTop1 = null
         cycleStartTime = System.currentTimeMillis()
         isScanningCycleActive = true
@@ -257,6 +269,7 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 val preview = Preview.Builder().build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
                 val analyzer = ImageAnalysis.Builder()
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                    .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
                     .build()
                     .also { it.setAnalyzer(cameraExecutor) { proxy -> processFrame(proxy) } }
                 provider.unbindAll()
@@ -301,34 +314,66 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         try {
             if (isClosing || !isScanningCycleActive) return
             val now = System.currentTimeMillis()
-            val rot = imageProxy.imageInfo.rotationDegrees
-            val raw = imageProxy.toBitmap()
-            val bitmap = if (rot != 0) rotateBitmap(raw, rot) else raw
-            val pred = classifier.classify(bitmap) ?: return
+            if (rgbInput.isEmpty() || imageProxy.planes.isEmpty()) return
+            val plane = imageProxy.planes[0]
+            frameSampler.sample(
+                buffer = plane.buffer,
+                width = imageProxy.width,
+                height = imageProxy.height,
+                rowStride = plane.rowStride,
+                pixelStride = plane.pixelStride,
+                rotationDegrees = imageProxy.imageInfo.rotationDegrees,
+                out = rgbInput
+            )
+            val pred = classifier.classifyRgb(rgbInput) ?: return
 
-            val cleanLabel = pred.label.trim().lowercase()
-            val confPct = (pred.confidence * 100).toInt()
+            val smooth = updateSmoothedScores(pred)
+            val rawRanked = if (smooth != null && pred.labels.isNotEmpty()) {
+                smooth.indices.sortedByDescending { smooth[it] }.map { idx ->
+                    TopPrediction(pred.labels.getOrElse(idx) { "unknown" }, smooth[idx])
+                }
+            } else {
+                pred.top3
+            }
+            // Версии купюр намеренно не объединяем: раздельные классы различаются лучше.
+            val ranked = rawRanked
+            val top1 = ranked.firstOrNull() ?: return
+            val top2 = ranked.getOrNull(1)
+
+            val cleanLabel = top1.label.trim().lowercase()
+            val confidence = top1.confidence
+            val margin = confidence - (top2?.confidence ?: 0f)
+            val confPct = (confidence * 100).toInt()
             val phrase = formatRussianNominal(cleanLabel)
             var decision = "WAIT"
 
-            if (phrase != null && pred.confidence >= CONFIDENCE_THRESHOLD) {
+            if (phrase != null && confidence >= POSSIBLE_THRESHOLD && margin >= POSSIBLE_MARGIN &&
+                confidence > bestCandidateConfidence
+            ) {
+                bestCandidateLabel = cleanLabel
+                bestCandidateConfidence = confidence
+            }
+
+            if (phrase != null && confidence >= CONFIDENT_THRESHOLD && margin >= CONFIDENT_MARGIN) {
                 stableFrameCount = if (cleanLabel == lastCandidateLabel) stableFrameCount + 1 else 1
                 lastCandidateLabel = cleanLabel
                 if (stableFrameCount >= REQUIRED_STABLE_FRAMES) decision = "SPEAK"
             } else {
                 stableFrameCount = 0
-                if (cleanLabel == "background" && pred.confidence >= 0.55f) decision = "BG"
+                if (cleanLabel == "background" && confidence >= 0.55f) decision = "BG"
             }
-            if (decision != "SPEAK" && (now - cycleStartTime > CYCLE_TIMEOUT_MS)) decision = "TIMEOUT"
+            if (decision != "SPEAK" && (now - cycleStartTime > CYCLE_TIMEOUT_MS)) {
+                decision = if (bestCandidateLabel != null) "UNSURE" else "TIMEOUT"
+            }
 
-            if (diagCsvFile != null && (decision == "SPEAK" || decision == "TIMEOUT" || (now - lastDiagLogTime >= DIAG_THROTTLE_MS) || (cleanLabel != lastLoggedTop1))) {
+            if (diagCsvFile != null && (decision == "SPEAK" || decision == "UNSURE" || decision == "TIMEOUT" || (now - lastDiagLogTime >= DIAG_THROTTLE_MS) || (cleanLabel != lastLoggedTop1))) {
                 lastDiagLogTime = now
                 lastLoggedTop1 = cleanLabel
-                val t1 = pred.top3.getOrNull(0)
-                val t2 = pred.top3.getOrNull(1)
-                val t3 = pred.top3.getOrNull(2)
-                val ts = SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(Date(now))
-                val line = "$ts,$cycleNumber,${t1?.label ?: cleanLabel},${"%.4f".format(Locale.US, t1?.confidence ?: pred.confidence)},${t2?.label ?: "-"},${"%.4f".format(Locale.US, t2?.confidence ?: 0f)},${t3?.label ?: "-"},${"%.4f".format(Locale.US, t3?.confidence ?: 0f)},$stableFrameCount/$REQUIRED_STABLE_FRAMES,$decision,${pred.inferenceMs}\n"
+                val t1 = ranked.getOrNull(0)
+                val t2 = ranked.getOrNull(1)
+                val t3 = ranked.getOrNull(2)
+                val ts = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(Date(now))
+                val line = "$ts,$cycleNumber,${t1?.label ?: cleanLabel},${"%.4f".format(Locale.US, t1?.confidence ?: confidence)},${t2?.label ?: "-"},${"%.4f".format(Locale.US, t2?.confidence ?: 0f)},${t3?.label ?: "-"},${"%.4f".format(Locale.US, t3?.confidence ?: 0f)},$stableFrameCount/$REQUIRED_STABLE_FRAMES,$decision,${pred.inferenceMs}\n"
                 try { diagCsvFile?.appendText(line) } catch (_: Exception) {}
             }
 
@@ -343,17 +388,27 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                         )
                     }
                 }
+            } else if (decision == "UNSURE") {
+                val candidateLabel = bestCandidateLabel
+                val candidateWords = candidateLabel?.let { formatNominalWords(it) }
+                val candidatePct = (bestCandidateConfidence * 100).toInt()
+                isScanningCycleActive = false
+                if (candidateWords != null) {
+                    runOnUiThread {
+                        if (!isClosing) {
+                            updateStatusForTalkBack(
+                                "Возможно, $candidateWords ($candidatePct%). Поднесите ближе или ОК — повтор",
+                                "Возможно, $candidateWords. Уверенность $candidatePct ${percentWord(candidatePct)}. Поднесите ближе или нажмите ОК для повтора, другая кнопка — выход",
+                                forceAnnounce = true
+                            )
+                        }
+                    }
+                } else {
+                    announceTimeout(cleanLabel, confPct)
+                }
             } else if (decision == "TIMEOUT") {
                 isScanningCycleActive = false
-                runOnUiThread {
-                    if (!isClosing) {
-                        updateStatusForTalkBack(
-                            "Номинал не распознан ($cleanLabel $confPct%). ОК — повтор, другая кнопка — выход",
-                            "Номинал не распознан. Нажмите ОК для повтора или другую кнопку для выхода",
-                            forceAnnounce = true
-                        )
-                    }
-                }
+                announceTimeout(cleanLabel, confPct)
             }
         } catch (e: Throwable) {
             runOnUiThread { if (!isClosing) statusText.text = "Сбой кадра: ${e.message}" }
@@ -362,26 +417,67 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
     }
 
-    private fun rotateBitmap(source: Bitmap, angle: Int): Bitmap {
-        val m = Matrix().apply { postRotate(angle.toFloat()) }
-        return Bitmap.createBitmap(source, 0, 0, source.width, source.height, m, true)
+    private fun updateSmoothedScores(pred: ClassificationResult): FloatArray? {
+        val probs = pred.probabilities
+        if (probs.isEmpty()) return null
+        val prev = smoothedScores
+        val arr = if (prev == null || prev.size != probs.size) {
+            probs.copyOf()
+        } else {
+            FloatArray(probs.size) { i -> prev[i] * (1f - EMA_ALPHA) + probs[i] * EMA_ALPHA }
+        }
+        smoothedScores = arr
+        return arr
+    }
+
+    private fun extractNominal(rawLabel: String): String? {
+        val clean = rawLabel.trim().lowercase()
+        if (clean.contains("background") || clean.contains("none") || clean.contains("empty")) return null
+        return Regex("^(\\d+)").find(
+            clean.removePrefix("banknote_").removePrefix("bancnote_").trim()
+        )?.groupValues?.get(1)
+    }
+
+    private fun formatNominalWords(rawLabel: String): String? {
+        return when (extractNominal(rawLabel)) {
+            "5" -> "пять рублей"
+            "10" -> "десять рублей"
+            "50" -> "пятьдесят рублей"
+            "100" -> "сто рублей"
+            "200" -> "двести рублей"
+            "500" -> "пятьсот рублей"
+            "1000" -> "одна тысяча рублей"
+            "2000" -> "две тысячи рублей"
+            "5000" -> "пять тысяч рублей"
+            else -> null
+        }
     }
 
     private fun formatRussianNominal(rawLabel: String): String? {
-        val clean = rawLabel.trim().lowercase()
-        if (clean.contains("background") || clean.contains("none") || clean.contains("empty")) return null
-        val nominal = Regex("^(\\d+)").find(clean.removePrefix("banknote_").removePrefix("bancnote_").trim())?.groupValues?.get(1)
-        return when (nominal) {
-            "5" -> "Купюра пять рублей"
-            "10" -> "Купюра десять рублей"
-            "50" -> "Купюра пятьдесят рублей"
-            "100" -> "Купюра сто рублей"
-            "200" -> "Купюра двести рублей"
-            "500" -> "Купюра пятьсот рублей"
-            "1000" -> "Купюра одна тысяча рублей"
-            "2000" -> "Купюра две тысячи рублей"
-            "5000" -> "Купюра пять тысяч рублей"
-            else -> null
+        val words = formatNominalWords(rawLabel) ?: return null
+        return "Купюра $words"
+    }
+
+    private fun percentWord(percent: Int): String {
+        val mod100 = percent % 100
+        val mod10 = percent % 10
+        return when {
+            mod100 in 11..14 -> "процентов"
+            mod10 == 1 -> "процент"
+            mod10 in 2..4 -> "процента"
+            else -> "процентов"
+        }
+    }
+
+    private fun announceTimeout(label: String, confPct: Int) {
+        runOnUiThread {
+            if (!isClosing) {
+                updateStatusForTalkBack(
+                    "Номинал не распознан ($label $confPct%). ОК — повтор, другая кнопка — выход",
+                    "Номинал не распознан. Нажмите ОК для повтора или другую кнопку для выхода",
+                    forceAnnounce = true
+                )
+            }
         }
     }
 
