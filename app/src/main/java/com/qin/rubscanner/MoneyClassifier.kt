@@ -69,6 +69,8 @@ class MoneyClassifier(context: Context) {
 
     fun isReady(): Boolean = interpreter != null && labels.isNotEmpty()
 
+    fun labelCount(): Int = labels.size
+
     /**
      * Классификация подготовленного RGB-кадра (значения 0..255, размер inputElements).
      * Входной и выходной буферы переиспользуются между кадрами.

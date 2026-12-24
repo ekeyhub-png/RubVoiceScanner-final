@@ -12,6 +12,7 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.view.Gravity
@@ -187,8 +188,16 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             val file = File(dir, "banknote_diag.csv")
             if (!file.exists() || file.length() == 0L) {
                 file.createNewFile()
-                file.appendText("ts,cycle,top1,top1_conf,top2,top2_conf,top3,top3_conf,stable,decision,inference_ms\n")
+                file.appendText("ts,cycle,top1,top1_conf,top2,top2_conf,top3,top3_conf,stable,decision,inference_ms,raw_top1,raw_conf,margin,reason,best_label,best_conf,prepare_ms,brightness,sharpness\n")
             }
+            val versionName = try {
+                packageManager.getPackageInfo(packageName, 0).versionName ?: "?"
+            } catch (_: Exception) {
+                "?"
+            }
+            val sessionTs = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
+            val device = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
+            file.appendText("# session ts=$sessionTs version=$versionName labels=${classifier.labelCount()} device=$device\n")
             diagCsvFile = file
         } catch (_: Exception) {}
     }
@@ -316,6 +325,7 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             val now = System.currentTimeMillis()
             if (rgbInput.isEmpty() || imageProxy.planes.isEmpty()) return
             val plane = imageProxy.planes[0]
+            val prepareStart = SystemClock.elapsedRealtime()
             frameSampler.sample(
                 buffer = plane.buffer,
                 width = imageProxy.width,
@@ -325,6 +335,7 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 rotationDegrees = imageProxy.imageInfo.rotationDegrees,
                 out = rgbInput
             )
+            val prepareMs = SystemClock.elapsedRealtime() - prepareStart
             val pred = classifier.classifyRgb(rgbInput) ?: return
 
             val smooth = updateSmoothedScores(pred)
@@ -373,7 +384,32 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 val t2 = ranked.getOrNull(1)
                 val t3 = ranked.getOrNull(2)
                 val ts = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(Date(now))
-                val line = "$ts,$cycleNumber,${t1?.label ?: cleanLabel},${"%.4f".format(Locale.US, t1?.confidence ?: confidence)},${t2?.label ?: "-"},${"%.4f".format(Locale.US, t2?.confidence ?: 0f)},${t3?.label ?: "-"},${"%.4f".format(Locale.US, t3?.confidence ?: 0f)},$stableFrameCount/$REQUIRED_STABLE_FRAMES,$decision,${pred.inferenceMs}\n"
+                val reason = computeReason(decision, phrase, cleanLabel, confidence, margin)
+                val brightness = computeBrightness(rgbInput, classifier.inputSize)
+                val sharpness = computeSharpness(rgbInput, classifier.inputSize)
+                val line = buildString {
+                    append(ts).append(',')
+                    append(cycleNumber).append(',')
+                    append(t1?.label ?: cleanLabel).append(',')
+                    append("%.4f".format(Locale.US, t1?.confidence ?: confidence)).append(',')
+                    append(t2?.label ?: "-").append(',')
+                    append("%.4f".format(Locale.US, t2?.confidence ?: 0f)).append(',')
+                    append(t3?.label ?: "-").append(',')
+                    append("%.4f".format(Locale.US, t3?.confidence ?: 0f)).append(',')
+                    append("$stableFrameCount/$REQUIRED_STABLE_FRAMES").append(',')
+                    append(decision).append(',')
+                    append(pred.inferenceMs).append(',')
+                    append(pred.label.trim().lowercase()).append(',')
+                    append("%.4f".format(Locale.US, pred.confidence)).append(',')
+                    append("%.4f".format(Locale.US, margin)).append(',')
+                    append(reason).append(',')
+                    append(bestCandidateLabel ?: "-").append(',')
+                    append("%.4f".format(Locale.US, bestCandidateConfidence)).append(',')
+                    append(prepareMs).append(',')
+                    append("%.1f".format(Locale.US, brightness)).append(',')
+                    append("%.1f".format(Locale.US, sharpness))
+                    append('\n')
+                }
                 try { diagCsvFile?.appendText(line) } catch (_: Exception) {}
             }
 
@@ -415,6 +451,70 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         } finally {
             imageProxy.close()
         }
+    }
+
+    private fun computeReason(
+        decision: String,
+        phrase: String?,
+        cleanLabel: String,
+        confidence: Float,
+        margin: Float
+    ): String {
+        return when (decision) {
+            "SPEAK" -> "ok"
+            "UNSURE" -> "timeout_unsure"
+            "TIMEOUT" -> when {
+                phrase == null && cleanLabel == "background" -> "background"
+                phrase == null -> "no_nominal"
+                confidence < POSSIBLE_THRESHOLD -> "low_conf"
+                margin < POSSIBLE_MARGIN -> "low_margin"
+                else -> "timeout"
+            }
+            "BG" -> "background"
+            else -> when {
+                phrase == null && cleanLabel == "background" -> "background"
+                phrase == null -> "no_nominal"
+                confidence < CONFIDENT_THRESHOLD -> "low_conf"
+                margin < CONFIDENT_MARGIN -> "low_margin"
+                else -> "stable_wait"
+            }
+        }
+    }
+
+    private fun computeBrightness(rgb: FloatArray, size: Int): Float {
+        val count = size * size
+        if (rgb.size < count * 3 || count == 0) return 0f
+        var sum = 0.0
+        var i = 0
+        while (i < count * 3) {
+            sum += rgb[i] + rgb[i + 1] + rgb[i + 2]
+            i += 3
+        }
+        return (sum / (count * 3.0)).toFloat()
+    }
+
+    private fun computeSharpness(rgb: FloatArray, size: Int): Float {
+        if (size < 2 || rgb.size < size * size * 3) return 0f
+        var sum = 0.0
+        var count = 0
+        var y = 0
+        while (y < size - 1) {
+            var x = 0
+            while (x < size - 1) {
+                val o = (y * size + x) * 3
+                val oRight = o + 3
+                val oDown = o + size * 3
+                val l = rgb[o] + rgb[o + 1] + rgb[o + 2]
+                val lRight = rgb[oRight] + rgb[oRight + 1] + rgb[oRight + 2]
+                val lDown = rgb[oDown] + rgb[oDown + 1] + rgb[oDown + 2]
+                sum += kotlin.math.abs(lRight - l) / 3.0
+                sum += kotlin.math.abs(lDown - l) / 3.0
+                count += 2
+                x++
+            }
+            y++
+        }
+        return if (count == 0) 0f else (sum / count).toFloat()
     }
 
     private fun updateSmoothedScores(pred: ClassificationResult): FloatArray? {
