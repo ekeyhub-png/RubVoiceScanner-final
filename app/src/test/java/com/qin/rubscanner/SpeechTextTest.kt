@@ -31,7 +31,7 @@ class SpeechTextTest {
     fun confidentPhrase() {
         val spoken = SpeechText.confidentSpoken("banknote_1000_2025", 99)!!
         assertEquals(
-            "Тысяча рублей, девяносто девять процентов. Нажмите ОК для следующего сканирования или другую кнопку для выхода",
+            "Тысяча рублей, девяносто девять процентов. Нажмите ОК для следующего сканирования",
             spoken
         )
         val visible = SpeechText.confidentVisible("banknote_1000_2025", 99)!!
@@ -42,7 +42,7 @@ class SpeechTextTest {
     fun unsurePhrase() {
         val spoken = SpeechText.unsureSpoken("banknote_500", 75)!!
         assertEquals(
-            "Возможно, пятьсот рублей, семьдесят пять процентов. Нажмите ОК для повтора или другую кнопку для выхода",
+            "Возможно, пятьсот рублей, семьдесят пять процентов. Нажмите ОК для повтора",
             spoken
         )
         val visible = SpeechText.unsureVisible("banknote_500", 75)!!
@@ -53,5 +53,19 @@ class SpeechTextTest {
     fun tooClosePhrase() {
         assertTrue(SpeechText.tooCloseSpoken().contains("Отведите купюру дальше"))
         assertEquals("Не распознано. Отведите купюру дальше (ОК — повтор)", SpeechText.tooCloseVisible())
+    }
+
+    @Test
+    fun spokenPhrasesDoNotMentionExitButton() {
+        val spoken = listOf(
+            SpeechText.confidentSpoken("banknote_1000_2025", 99)!!,
+            SpeechText.unsureSpoken("banknote_500", 75)!!,
+            SpeechText.tooCloseSpoken(),
+            SpeechText.notRecognizedSpoken()
+        )
+        for (s in spoken) {
+            assertTrue("Лишняя подсказка про выход в озвучке: $s", !s.contains("другую кнопку"))
+            assertTrue(s.contains("ОК"))
+        }
     }
 }

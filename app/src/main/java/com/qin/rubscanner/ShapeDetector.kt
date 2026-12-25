@@ -229,8 +229,10 @@ class ShapeDetector {
                 }
             }
             if (oneCorner != null) {
+                val corners = oneCorner.corners.map { PtF(it.x * ow / gw, it.y * oh / gh) }
                 return ShapeResult(
                     status = ShapeStatus.ONE_CORNER,
+                    corners = corners,
                     frameW = ow,
                     frameH = oh,
                     elapsedMs = SystemClock.elapsedRealtime() - start
@@ -288,7 +290,7 @@ class ShapeDetector {
         val score: Float
     )
 
-    private data class OneCornerCandidate(val score: Float)
+    private data class OneCornerCandidate(val score: Float, val corners: List<PtF>)
 
     private fun evaluateFullQuad(
         a: Seg, b: Seg, c: Seg, d: Seg,
@@ -488,7 +490,10 @@ class ShapeDetector {
         val nearB = min(dist(q, endpoint1(b)), dist(q, endpoint2(b)))
         if (nearA > max(12f, 0.5f * lenA + 6f) || nearB > max(12f, 0.5f * lenB + 6f)) return null
 
-        return OneCornerCandidate((lenA + lenB) * (1f - abs(rayAngle - 90f) / 90f))
+        return OneCornerCandidate(
+            score = (lenA + lenB) * (1f - abs(rayAngle - 90f) / 90f),
+            corners = listOf(q, farA, farB)
+        )
     }
 
     private fun findFullByContour(

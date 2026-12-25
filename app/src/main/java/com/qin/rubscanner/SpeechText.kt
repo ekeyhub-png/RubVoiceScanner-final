@@ -76,8 +76,7 @@ object SpeechText {
 
     fun confidentSpoken(rawLabel: String, percent: Int): String? {
         val nominal = nominalWords(rawLabel) ?: return null
-        return "${capitalize(nominal)}, ${percentWords(percent)}. " +
-            "Нажмите ОК для следующего сканирования или другую кнопку для выхода"
+        return "${capitalize(nominal)}, ${percentWords(percent)}. Нажмите ОК для следующего сканирования"
     }
 
     fun confidentVisible(rawLabel: String, percent: Int): String? {
@@ -87,8 +86,7 @@ object SpeechText {
 
     fun unsureSpoken(rawLabel: String, percent: Int): String? {
         val nominal = nominalWords(rawLabel) ?: return null
-        return "Возможно, $nominal, ${percentWords(percent)}. " +
-            "Нажмите ОК для повтора или другую кнопку для выхода"
+        return "Возможно, $nominal, ${percentWords(percent)}. Нажмите ОК для повтора"
     }
 
     fun unsureVisible(rawLabel: String, percent: Int): String? {
@@ -97,12 +95,12 @@ object SpeechText {
     }
 
     fun tooCloseSpoken(): String =
-        "Не распознано. Отведите купюру дальше. Нажмите ОК для повтора или другую кнопку для выхода"
+        "Не распознано. Отведите купюру дальше. Нажмите ОК для повтора"
 
     fun tooCloseVisible(): String = "Не распознано. Отведите купюру дальше (ОК — повтор)"
 
     fun notRecognizedSpoken(): String =
-        "Номинал не распознан. Нажмите ОК для повтора или другую кнопку для выхода"
+        "Номинал не распознан. Нажмите ОК для повтора"
 
     fun notRecognizedVisible(): String = "Номинал не распознан (ОК — повтор)"
 }

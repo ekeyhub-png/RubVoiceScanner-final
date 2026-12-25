@@ -74,6 +74,9 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private lateinit var frameSampler: FrameSampler
     private lateinit var shapeDetector: ShapeDetector
     private lateinit var noteVerifier: NoteVerifier
+    private lateinit var overlayView: ShapeOverlayView
+    private var diagEnabled = false
+    private var sysLogger: SystemLogger? = null
     private var rgbInput = FloatArray(0)
     private var tts: TextToSpeech? = null
     private var camera: Camera? = null
@@ -114,9 +117,13 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         title = "Сканер купюр"
+        diagEnabled = MainActivity.isDiagLoggingEnabled(this)
 
         val root = FrameLayout(this).apply { importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES }
         previewView = PreviewView(this).apply { importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO }
+        overlayView = ShapeOverlayView(this).apply {
+            visibility = if (diagEnabled) View.VISIBLE else View.GONE
+        }
         statusText = TextView(this).apply {
             setTextColor(Color.YELLOW)
             setBackgroundColor(0x99000000.toInt())
@@ -133,6 +140,7 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             gravity = Gravity.BOTTOM
         }
         root.addView(previewView)
+        root.addView(overlayView, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
         root.addView(statusText, params)
         setContentView(root)
 
@@ -154,6 +162,9 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         if (classifier.isReady()) rgbInput = FloatArray(classifier.inputElements)
         tts = TextToSpeech(this, this)
         initDiagCsv()
+        if (diagEnabled) {
+            sysLogger = SystemLogger(this).also { it.init() }
+        }
 
         // Эталоны ЦБ и ORB-дескрипторы грузятся в фоне, пока пользователь ещё не начал скан.
         // Инициализация OpenCV должна пройти до ORB.create() внутри load().
@@ -264,6 +275,8 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         lastVerifyOutcome = null
         lastVerifyLabel = null
         lastVerifyTime = 0L
+        sysLogger?.resetCycle()
+        if (diagEnabled) runOnUiThread { overlayView.clear() }
         cycleStartTime = System.currentTimeMillis()
         isScanningCycleActive = true
 
@@ -349,6 +362,8 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         try {
             if (isClosing || !isScanningCycleActive) return
             val now = System.currentTimeMillis()
+            val frameStartElapsed = SystemClock.elapsedRealtime()
+            val frameInfo = sysLogger?.beginFrame(frameStartElapsed)
             if (rgbInput.isEmpty() || imageProxy.planes.isEmpty()) return
             val plane = imageProxy.planes[0]
             val rotation = imageProxy.imageInfo.rotationDegrees
@@ -384,10 +399,11 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             val isNominal = SpeechText.nominalWords(cleanLabel) != null
             val shapeBypass = !shapeDetector.isAvailable
 
-            // 1. Форма купюры: проверяем только когда нейросеть предложила номинал.
+            // 1. Форма купюры: в обычном режиме — только когда нейросеть предложила номинал;
+            // при включённом логе — на каждом кадре, чтобы оверлей показывал калибровку.
             var shape = ShapeResult(if (shapeBypass) ShapeStatus.UNAVAILABLE else ShapeStatus.NONE)
             var shapeMs = 0L
-            if (!shapeBypass && isNominal && confidence >= POSSIBLE_THRESHOLD) {
+            if (!shapeBypass && (diagEnabled || (isNominal && confidence >= POSSIBLE_THRESHOLD))) {
                 shape = shapeDetector.detect(
                     plane.buffer, imageProxy.width, imageProxy.height,
                     plane.rowStride, plane.pixelStride, rotation
@@ -507,7 +523,27 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             val tooClose = shape.status == ShapeStatus.ONE_CORNER ||
                 (shape.status == ShapeStatus.NONE && isNominal && confidence >= POSSIBLE_THRESHOLD)
 
+            if (diagEnabled) {
+                val caption = buildString {
+                    append(shape.status.name).append("  ").append(shapeMs).append("ms")
+                    append("  |  ").append(cleanLabel).append(' ').append((confidence * 100).toInt()).append('%')
+                    if (verifyOutcome != null) {
+                        append("  inl=").append(verifyOutcome.inliers(cleanLabel))
+                        append(" col=").append("%.2f".format(Locale.US, verifyOutcome.color(cleanLabel)))
+                    }
+                    if (finalLabel != null && finalLabel != cleanLabel) {
+                        append("  -> ").append(finalLabel).append(' ').append(finalPct).append('%')
+                    }
+                    if (verifyReason.isNotEmpty()) append("  ").append(verifyReason)
+                }
+                runOnUiThread {
+                    if (!isClosing) overlayView.update(shape, caption)
+                }
+            }
+
+            var diagMs = 0L
             if (diagCsvFile != null && (decision == "SPEAK" || decision == "UNSURE" || decision == "TIMEOUT" || (now - lastDiagLogTime >= DIAG_THROTTLE_MS) || (cleanLabel != lastLoggedTop1))) {
+                val diagStart = SystemClock.elapsedRealtime()
                 lastDiagLogTime = now
                 lastLoggedTop1 = cleanLabel
                 val t1 = ranked.getOrNull(0)
@@ -551,6 +587,24 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     append('\n')
                 }
                 try { diagCsvFile?.appendText(line) } catch (_: Exception) {}
+                diagMs = SystemClock.elapsedRealtime() - diagStart
+            }
+
+            sysLogger?.let { logger ->
+                val totalMs = SystemClock.elapsedRealtime() - frameStartElapsed
+                val decisive = decision == "SPEAK" || decision == "UNSURE" || decision == "TIMEOUT"
+                logger.maybeLog(
+                    nowElapsed = frameStartElapsed,
+                    cycle = cycleNumber,
+                    frame = frameInfo ?: SystemLogger.FrameInfo(0L, 0L),
+                    totalMs = totalMs,
+                    prepareMs = prepareMs,
+                    inferenceMs = pred.inferenceMs,
+                    shapeMs = shapeMs,
+                    verifyMs = verifyMs,
+                    diagMs = diagMs,
+                    force = decisive
+                )
             }
 
             val speakLabel = finalLabel
@@ -704,6 +758,7 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         if (isClosing) return
         isClosing = true
         isScanningCycleActive = false
+        if (diagEnabled) runOnUiThread { overlayView.clear() }
         mainHandler.removeCallbacksAndMessages(null)
         try { camera?.cameraControl?.enableTorch(false) } catch (_: Exception) {}
         val exitPhrase = "Сканер купюр закрыт"
