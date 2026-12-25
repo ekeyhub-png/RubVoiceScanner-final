@@ -13,6 +13,11 @@ android {
         targetSdk = 33
         versionCode = 1
         versionName = "1.0"
+
+        ndk {
+            // Сканер работает на Qin F22 Pro (arm64); 32-битные x86-библиотеки OpenCV не нужны.
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        }
     }
 
     buildTypes {
@@ -33,6 +38,13 @@ android {
     androidResources {
         noCompress += "tflite"
     }
+
+    packaging {
+        jniLibs {
+            // OpenCV и LiteRT могут поставлять общий libc++_shared.so.
+            pickFirsts += listOf("**/libc++_shared.so")
+        }
+    }
 }
 
 dependencies {
@@ -49,4 +61,9 @@ dependencies {
 
     implementation("com.google.ai.edge.litert:litert:1.4.0")
     implementation("com.google.ai.edge.litert:litert-support:1.4.0")
+
+    // Геометрия купюры, выпрямление, цвет и ORB-сравнение с эталонами ЦБ.
+    implementation("org.opencv:opencv:4.10.0")
+
+    testImplementation("junit:junit:4.13.2")
 }

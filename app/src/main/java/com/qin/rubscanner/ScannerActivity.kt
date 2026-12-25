@@ -56,6 +56,15 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         private const val REQUIRED_STABLE_FRAMES = 5
         private const val CYCLE_TIMEOUT_MS = 5000L
         private const val DIAG_THROTTLE_MS = 500L
+
+        // Ступень верификации: при уверенности CNN ниже 97% подключаются форма, цвет и фрагменты.
+        private const val VERIFY_THRESHOLD = 0.97f
+        private const val VERIFY_THROTTLE_MS = 250L
+        private const val STRONG_INLIERS = 20
+        private const val STRONG_INLIERS_GAP = 8
+        private const val MIN_SUPPORT_INLIERS = 16
+        private const val MIN_SUPPORT_INLIERS_FALLBACK = 10
+        private const val MIN_SUPPORT_COLOR = 0.85f
     }
 
     private lateinit var previewView: PreviewView
@@ -63,6 +72,8 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private lateinit var cameraExecutor: ExecutorService
     private lateinit var classifier: MoneyClassifier
     private lateinit var frameSampler: FrameSampler
+    private lateinit var shapeDetector: ShapeDetector
+    private lateinit var noteVerifier: NoteVerifier
     private var rgbInput = FloatArray(0)
     private var tts: TextToSpeech? = null
     private var camera: Camera? = null
@@ -86,6 +97,10 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private var lastDiagLogTime = 0L
     private var lastLoggedTop1: String? = null
     private var diagCsvFile: File? = null
+
+    private var lastVerifyTime = 0L
+    private var lastVerifyLabel: String? = null
+    private var lastVerifyOutcome: VerifyOutcome? = null
 
     private val commandReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -134,9 +149,17 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         cameraExecutor = Executors.newSingleThreadExecutor()
         classifier = MoneyClassifier(this)
         frameSampler = FrameSampler(classifier.inputSize)
+        shapeDetector = ShapeDetector()
+        noteVerifier = NoteVerifier(this)
         if (classifier.isReady()) rgbInput = FloatArray(classifier.inputElements)
         tts = TextToSpeech(this, this)
         initDiagCsv()
+
+        // Эталоны ЦБ и ORB-дескрипторы грузятся в фоне, пока пользователь ещё не начал скан.
+        // Инициализация OpenCV должна пройти до ORB.create() внутри load().
+        if (shapeDetector.isAvailable) {
+            cameraExecutor.execute { noteVerifier.load() }
+        }
 
         isScanningCycleActive = false
         val readyMsg = if (classifier.isReady()) "Сканер готов. Нажмите ОК для сканирования" else "Ошибка модели: ${classifier.initError}"
@@ -188,7 +211,7 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             val file = File(dir, "banknote_diag.csv")
             if (!file.exists() || file.length() == 0L) {
                 file.createNewFile()
-                file.appendText("ts,cycle,top1,top1_conf,top2,top2_conf,top3,top3_conf,stable,decision,inference_ms,raw_top1,raw_conf,margin,reason,best_label,best_conf,prepare_ms,brightness,sharpness\n")
+                file.appendText("ts,cycle,top1,top1_conf,top2,top2_conf,top3,top3_conf,stable,decision,inference_ms,raw_top1,raw_conf,margin,reason,best_label,best_conf,prepare_ms,brightness,sharpness,shape,shape_ms,verify_label,verify_inliers,verify_color,verify_ms,final_label,final_conf,verify_reason\n")
             }
             val versionName = try {
                 packageManager.getPackageInfo(packageName, 0).versionName ?: "?"
@@ -238,6 +261,9 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         bestCandidateLabel = null
         bestCandidateConfidence = 0f
         lastLoggedTop1 = null
+        lastVerifyOutcome = null
+        lastVerifyLabel = null
+        lastVerifyTime = 0L
         cycleStartTime = System.currentTimeMillis()
         isScanningCycleActive = true
 
@@ -325,6 +351,7 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             val now = System.currentTimeMillis()
             if (rgbInput.isEmpty() || imageProxy.planes.isEmpty()) return
             val plane = imageProxy.planes[0]
+            val rotation = imageProxy.imageInfo.rotationDegrees
             val prepareStart = SystemClock.elapsedRealtime()
             frameSampler.sample(
                 buffer = plane.buffer,
@@ -332,7 +359,7 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 height = imageProxy.height,
                 rowStride = plane.rowStride,
                 pixelStride = plane.pixelStride,
-                rotationDegrees = imageProxy.imageInfo.rotationDegrees,
+                rotationDegrees = rotation,
                 out = rgbInput
             )
             val prepareMs = SystemClock.elapsedRealtime() - prepareStart
@@ -354,28 +381,131 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             val cleanLabel = top1.label.trim().lowercase()
             val confidence = top1.confidence
             val margin = confidence - (top2?.confidence ?: 0f)
-            val confPct = (confidence * 100).toInt()
-            val phrase = formatRussianNominal(cleanLabel)
-            var decision = "WAIT"
+            val isNominal = SpeechText.nominalWords(cleanLabel) != null
+            val shapeBypass = !shapeDetector.isAvailable
 
-            if (phrase != null && confidence >= POSSIBLE_THRESHOLD && margin >= POSSIBLE_MARGIN &&
-                confidence > bestCandidateConfidence
-            ) {
-                bestCandidateLabel = cleanLabel
-                bestCandidateConfidence = confidence
+            // 1. Форма купюры: проверяем только когда нейросеть предложила номинал.
+            var shape = ShapeResult(if (shapeBypass) ShapeStatus.UNAVAILABLE else ShapeStatus.NONE)
+            var shapeMs = 0L
+            if (!shapeBypass && isNominal && confidence >= POSSIBLE_THRESHOLD) {
+                shape = shapeDetector.detect(
+                    plane.buffer, imageProxy.width, imageProxy.height,
+                    plane.rowStride, plane.pixelStride, rotation
+                )
+                shapeMs = shape.elapsedMs
+            }
+            val shapeOk = shapeBypass || shape.valid
+
+            // 2. Решение по кадру: CNN + форма + (цвет и фрагменты при уверенности ниже 97%).
+            var finalLabel: String? = if (isNominal) cleanLabel else null
+            var finalConf = confidence
+            var verifiedByMatch = false
+            var confidentMarginOk = margin >= CONFIDENT_MARGIN
+            var candidateMarginOk = margin >= POSSIBLE_MARGIN
+            var verifyReason = ""
+            var verifyOutcome: VerifyOutcome? = null
+            var verifyMs = 0L
+
+            if (isNominal) {
+                if (!shapeOk) {
+                    finalLabel = null
+                    finalConf = 0f
+                    verifyReason = "shape_rejected"
+                } else if (shapeBypass || confidence >= VERIFY_THRESHOLD) {
+                    verifyReason = if (shapeBypass) "shape_bypass" else "high_conf"
+                } else {
+                    var vo: VerifyOutcome? = null
+                    if (noteVerifier.ready) {
+                        val needRun = lastVerifyOutcome == null || lastVerifyLabel != cleanLabel ||
+                            (now - lastVerifyTime >= VERIFY_THROTTLE_MS)
+                        if (needRun) {
+                            val runStart = SystemClock.elapsedRealtime()
+                            val fresh = noteVerifier.verifyFrame(
+                                plane.buffer, imageProxy.width, imageProxy.height,
+                                plane.rowStride, plane.pixelStride, rotation, shape
+                            )
+                            if (fresh != null) {
+                                lastVerifyOutcome = fresh
+                                lastVerifyLabel = cleanLabel
+                                lastVerifyTime = now
+                                verifyMs = SystemClock.elapsedRealtime() - runStart
+                            }
+                        }
+                        vo = lastVerifyOutcome
+                    }
+                    verifyOutcome = vo
+                    if (vo != null) {
+                        val topInl = vo.inliers(cleanLabel)
+                        val topColor = vo.color(cleanLabel)
+                        val bestLabel = vo.bestLabel
+                        val bestInl = vo.bestInliers
+                        val secondInl = vo.secondInliers
+                        val bestColor = if (bestLabel != null) vo.color(bestLabel) else 0f
+                        val strongBest = bestLabel != null && bestInl >= STRONG_INLIERS &&
+                            bestInl >= secondInl + STRONG_INLIERS_GAP
+                        when {
+                            strongBest && bestLabel == cleanLabel -> {
+                                verifiedByMatch = true
+                                finalLabel = cleanLabel
+                                finalConf = confidence
+                                confidentMarginOk = true
+                                candidateMarginOk = true
+                                verifyReason = "match_top1"
+                            }
+                            strongBest && bestLabel != null && SpeechText.nominalWords(bestLabel) != null -> {
+                                val overConf = (0.50f + 0.012f * minOf(bestInl, 30) + 0.15f * bestColor)
+                                    .coerceIn(0.60f, 0.89f)
+                                finalLabel = bestLabel
+                                finalConf = overConf
+                                verifiedByMatch = true
+                                candidateMarginOk = true
+                                confidentMarginOk = false
+                                verifyReason = "match_override"
+                            }
+                            topInl >= MIN_SUPPORT_INLIERS ||
+                                (topInl >= MIN_SUPPORT_INLIERS_FALLBACK && topColor >= MIN_SUPPORT_COLOR) -> {
+                                finalLabel = cleanLabel
+                                finalConf = if (confidence >= CONFIDENT_THRESHOLD) minOf(confidence, 0.89f) else confidence
+                                confidentMarginOk = false
+                                verifyReason = "weak_support"
+                            }
+                            else -> {
+                                finalLabel = null
+                                finalConf = 0f
+                                verifyReason = "verify_failed"
+                            }
+                        }
+                    } else {
+                        finalConf = if (confidence >= CONFIDENT_THRESHOLD) minOf(confidence, 0.89f) else confidence
+                        confidentMarginOk = false
+                        verifyReason = if (noteVerifier.ready) "verify_na" else "verifier_not_ready"
+                    }
+                }
             }
 
-            if (phrase != null && confidence >= CONFIDENT_THRESHOLD && margin >= CONFIDENT_MARGIN) {
-                stableFrameCount = if (cleanLabel == lastCandidateLabel) stableFrameCount + 1 else 1
-                lastCandidateLabel = cleanLabel
+            val resolvedNominal = finalLabel != null && finalLabel.let { SpeechText.nominalWords(it) } != null
+            val finalPct = (finalConf * 100).toInt()
+            var decision = "WAIT"
+
+            if (resolvedNominal && finalConf >= CONFIDENT_THRESHOLD && (confidentMarginOk || verifiedByMatch)) {
+                stableFrameCount = if (finalLabel == lastCandidateLabel) stableFrameCount + 1 else 1
+                lastCandidateLabel = finalLabel
                 if (stableFrameCount >= REQUIRED_STABLE_FRAMES) decision = "SPEAK"
             } else {
                 stableFrameCount = 0
                 if (cleanLabel == "background" && confidence >= 0.55f) decision = "BG"
             }
+            if (resolvedNominal && finalConf >= POSSIBLE_THRESHOLD && (candidateMarginOk || verifiedByMatch) &&
+                finalConf > bestCandidateConfidence
+            ) {
+                bestCandidateLabel = finalLabel
+                bestCandidateConfidence = finalConf
+            }
             if (decision != "SPEAK" && (now - cycleStartTime > CYCLE_TIMEOUT_MS)) {
                 decision = if (bestCandidateLabel != null) "UNSURE" else "TIMEOUT"
             }
+            val tooClose = shape.status == ShapeStatus.ONE_CORNER ||
+                (shape.status == ShapeStatus.NONE && isNominal && confidence >= POSSIBLE_THRESHOLD)
 
             if (diagCsvFile != null && (decision == "SPEAK" || decision == "UNSURE" || decision == "TIMEOUT" || (now - lastDiagLogTime >= DIAG_THROTTLE_MS) || (cleanLabel != lastLoggedTop1))) {
                 lastDiagLogTime = now
@@ -384,9 +514,10 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 val t2 = ranked.getOrNull(1)
                 val t3 = ranked.getOrNull(2)
                 val ts = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(Date(now))
-                val reason = computeReason(decision, phrase, cleanLabel, confidence, margin)
+                val reason = computeReason(decision, isNominal, cleanLabel, confidence, margin, verifyReason, tooClose)
                 val brightness = computeBrightness(rgbInput, classifier.inputSize)
                 val sharpness = computeSharpness(rgbInput, classifier.inputSize)
+                val verifyColorLog = verifyOutcome?.color(cleanLabel) ?: 0f
                 val line = buildString {
                     append(ts).append(',')
                     append(cycleNumber).append(',')
@@ -407,44 +538,47 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     append("%.4f".format(Locale.US, bestCandidateConfidence)).append(',')
                     append(prepareMs).append(',')
                     append("%.1f".format(Locale.US, brightness)).append(',')
-                    append("%.1f".format(Locale.US, sharpness))
+                    append("%.1f".format(Locale.US, sharpness)).append(',')
+                    append(shape.status.name).append(',')
+                    append(shapeMs).append(',')
+                    append(verifyOutcome?.bestLabel ?: "-").append(',')
+                    append(verifyOutcome?.bestInliers ?: 0).append(',')
+                    append("%.3f".format(Locale.US, verifyColorLog)).append(',')
+                    append(verifyMs).append(',')
+                    append(finalLabel ?: "-").append(',')
+                    append("%.4f".format(Locale.US, finalConf)).append(',')
+                    append(verifyReason)
                     append('\n')
                 }
                 try { diagCsvFile?.appendText(line) } catch (_: Exception) {}
             }
 
-            if (decision == "SPEAK" && phrase != null) {
-                isScanningCycleActive = false
-                runOnUiThread {
-                    if (!isClosing) {
-                        updateStatusForTalkBack(
-                            "$phrase ($confPct%). ОК — следующая, другая кнопка — выход",
-                            "$phrase. Нажмите ОК для следующей купюры или другую кнопку для выхода",
-                            forceAnnounce = true
-                        )
+            val speakLabel = finalLabel
+            if (decision == "SPEAK" && speakLabel != null) {
+                val spoken = SpeechText.confidentSpoken(speakLabel, finalPct)
+                val visible = SpeechText.confidentVisible(speakLabel, finalPct)
+                if (spoken != null && visible != null) {
+                    isScanningCycleActive = false
+                    runOnUiThread {
+                        if (!isClosing) updateStatusForTalkBack(visible, spoken, forceAnnounce = true)
                     }
                 }
             } else if (decision == "UNSURE") {
                 val candidateLabel = bestCandidateLabel
-                val candidateWords = candidateLabel?.let { formatNominalWords(it) }
                 val candidatePct = (bestCandidateConfidence * 100).toInt()
+                val spoken = candidateLabel?.let { SpeechText.unsureSpoken(it, candidatePct) }
+                val visible = candidateLabel?.let { SpeechText.unsureVisible(it, candidatePct) }
                 isScanningCycleActive = false
-                if (candidateWords != null) {
+                if (spoken != null && visible != null) {
                     runOnUiThread {
-                        if (!isClosing) {
-                            updateStatusForTalkBack(
-                                "Возможно, $candidateWords ($candidatePct%). Поднесите ближе или ОК — повтор",
-                                "Возможно, $candidateWords. Уверенность $candidatePct ${percentWord(candidatePct)}. Поднесите ближе или нажмите ОК для повтора, другая кнопка — выход",
-                                forceAnnounce = true
-                            )
-                        }
+                        if (!isClosing) updateStatusForTalkBack(visible, spoken, forceAnnounce = true)
                     }
                 } else {
-                    announceTimeout(cleanLabel, confPct)
+                    announceNotRecognized()
                 }
             } else if (decision == "TIMEOUT") {
                 isScanningCycleActive = false
-                announceTimeout(cleanLabel, confPct)
+                if (tooClose) announceTooClose() else announceNotRecognized()
             }
         } catch (e: Throwable) {
             runOnUiThread { if (!isClosing) statusText.text = "Сбой кадра: ${e.message}" }
@@ -455,25 +589,33 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private fun computeReason(
         decision: String,
-        phrase: String?,
+        isNominal: Boolean,
         cleanLabel: String,
         confidence: Float,
-        margin: Float
+        margin: Float,
+        verifyReason: String,
+        tooClose: Boolean
     ): String {
         return when (decision) {
-            "SPEAK" -> "ok"
+            "SPEAK" -> if (verifyReason.isNotEmpty()) verifyReason else "ok"
             "UNSURE" -> "timeout_unsure"
             "TIMEOUT" -> when {
-                phrase == null && cleanLabel == "background" -> "background"
-                phrase == null -> "no_nominal"
+                tooClose -> "too_close"
+                verifyReason == "verify_failed" -> "verify_failed"
+                verifyReason == "shape_rejected" -> "shape_rejected"
+                !isNominal && cleanLabel == "background" -> "background"
+                !isNominal -> "no_nominal"
                 confidence < POSSIBLE_THRESHOLD -> "low_conf"
                 margin < POSSIBLE_MARGIN -> "low_margin"
                 else -> "timeout"
             }
             "BG" -> "background"
             else -> when {
-                phrase == null && cleanLabel == "background" -> "background"
-                phrase == null -> "no_nominal"
+                !isNominal && cleanLabel == "background" -> "background"
+                !isNominal -> "no_nominal"
+                verifyReason == "shape_rejected" -> "shape_rejected"
+                verifyReason == "verify_failed" -> "verify_failed"
+                verifyReason.isNotEmpty() -> verifyReason
                 confidence < CONFIDENT_THRESHOLD -> "low_conf"
                 margin < CONFIDENT_MARGIN -> "low_margin"
                 else -> "stable_wait"
@@ -530,51 +672,24 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         return arr
     }
 
-    private fun extractNominal(rawLabel: String): String? {
-        val clean = rawLabel.trim().lowercase()
-        if (clean.contains("background") || clean.contains("none") || clean.contains("empty")) return null
-        return Regex("^(\\d+)").find(
-            clean.removePrefix("banknote_").removePrefix("bancnote_").trim()
-        )?.groupValues?.get(1)
-    }
-
-    private fun formatNominalWords(rawLabel: String): String? {
-        return when (extractNominal(rawLabel)) {
-            "5" -> "пять рублей"
-            "10" -> "десять рублей"
-            "50" -> "пятьдесят рублей"
-            "100" -> "сто рублей"
-            "200" -> "двести рублей"
-            "500" -> "пятьсот рублей"
-            "1000" -> "одна тысяча рублей"
-            "2000" -> "две тысячи рублей"
-            "5000" -> "пять тысяч рублей"
-            else -> null
-        }
-    }
-
-    private fun formatRussianNominal(rawLabel: String): String? {
-        val words = formatNominalWords(rawLabel) ?: return null
-        return "Купюра $words"
-    }
-
-    private fun percentWord(percent: Int): String {
-        val mod100 = percent % 100
-        val mod10 = percent % 10
-        return when {
-            mod100 in 11..14 -> "процентов"
-            mod10 == 1 -> "процент"
-            mod10 in 2..4 -> "процента"
-            else -> "процентов"
-        }
-    }
-
-    private fun announceTimeout(label: String, confPct: Int) {
+    private fun announceTooClose() {
         runOnUiThread {
             if (!isClosing) {
                 updateStatusForTalkBack(
-                    "Номинал не распознан ($label $confPct%). ОК — повтор, другая кнопка — выход",
-                    "Номинал не распознан. Нажмите ОК для повтора или другую кнопку для выхода",
+                    SpeechText.tooCloseVisible(),
+                    SpeechText.tooCloseSpoken(),
+                    forceAnnounce = true
+                )
+            }
+        }
+    }
+
+    private fun announceNotRecognized() {
+        runOnUiThread {
+            if (!isClosing) {
+                updateStatusForTalkBack(
+                    SpeechText.notRecognizedVisible(),
+                    SpeechText.notRecognizedSpoken(),
                     forceAnnounce = true
                 )
             }
@@ -623,6 +738,7 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         try { camera?.cameraControl?.enableTorch(false) } catch (_: Exception) {}
         cameraExecutor.shutdown()
         classifier.close()
+        noteVerifier.close()
         tts?.stop()
         tts?.shutdown()
         super.onDestroy()
