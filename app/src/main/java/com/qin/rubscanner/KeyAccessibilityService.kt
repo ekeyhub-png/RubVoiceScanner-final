@@ -28,7 +28,7 @@ class KeyAccessibilityService : AccessibilityService() {
     private var focusRequest: AudioFocusRequest? = null
 
     companion object {
-        private const val HOLD_DURATION_MS = 3000L
+        private const val HOLD_DURATION_MS = 2000L
         var instance: KeyAccessibilityService? = null
     }
 
@@ -60,7 +60,7 @@ class KeyAccessibilityService : AccessibilityService() {
                 code == KeyEvent.KEYCODE_ENTER ||
                 code == KeyEvent.KEYCODE_NUMPAD_ENTER
 
-        // 1. Сканер ещё не открыт: ждём удержания центральной кнопки 3 секунды
+        // 1. Сканер ещё не открыт: ждём удержания центральной кнопки 2 секунды
         if (!isScannerActive) {
             if (!isCenterKey) {
                 return super.onKeyEvent(event)

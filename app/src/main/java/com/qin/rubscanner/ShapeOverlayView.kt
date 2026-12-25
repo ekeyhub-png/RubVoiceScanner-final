@@ -13,15 +13,13 @@ import kotlin.math.max
 
 /**
  * Диагностический оверлей поверх превью (только при включённом логировании):
- * зелёный контур найденной купюры (FULL/PARTIAL), оранжевые стороны для ONE_CORNER
- * и компактная подпись со статусом формы и уверенностью.
+ * зелёный контур купюры по маске нейросети (FULL/PARTIAL) и компактная подпись.
  */
 class ShapeOverlayView(context: Context) : View(context) {
 
     private val density = resources.displayMetrics.density
     private val green = Color.rgb(34, 197, 94)
     private val greenFill = Color.argb(46, 34, 197, 94)
-    private val orange = Color.rgb(245, 158, 11)
 
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
@@ -128,22 +126,6 @@ class ShapeOverlayView(context: Context) : View(context) {
                 for (pt in dotPoints) {
                     canvas.drawCircle(pt.x, pt.y, dp(6f), dotFillPaint)
                     canvas.drawCircle(pt.x, pt.y, dp(6f), dotStrokePaint)
-                }
-            }
-            ShapeStatus.ONE_CORNER -> {
-                // corners = [угол, конец первой стороны, конец второй стороны]
-                if (dotPoints.size >= 3) {
-                    val corner = dotPoints[0]
-                    strokePaint.color = orange
-                    dotStrokePaint.color = orange
-                    for (i in 1..2) {
-                        canvas.drawLine(corner.x, corner.y, dotPoints[i].x, dotPoints[i].y, shadowPaint)
-                        canvas.drawLine(corner.x, corner.y, dotPoints[i].x, dotPoints[i].y, strokePaint)
-                        canvas.drawCircle(dotPoints[i].x, dotPoints[i].y, dp(5f), dotFillPaint)
-                        canvas.drawCircle(dotPoints[i].x, dotPoints[i].y, dp(5f), dotStrokePaint)
-                    }
-                    canvas.drawCircle(corner.x, corner.y, dp(6.5f), dotFillPaint)
-                    canvas.drawCircle(corner.x, corner.y, dp(6.5f), dotStrokePaint)
                 }
             }
             else -> {}

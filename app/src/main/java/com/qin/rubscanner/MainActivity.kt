@@ -27,10 +27,17 @@ class MainActivity : AppCompatActivity() {
     companion object {
         const val PREFS_NAME = "rub_scanner_prefs"
         const val KEY_DIAG_LOGGING = "diag_logging_enabled"
+        const val KEY_FREEZE_DEBUG = "freeze_debug_enabled"
 
         fun isDiagLoggingEnabled(context: Context): Boolean {
             return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .getBoolean(KEY_DIAG_LOGGING, false)
+        }
+
+        /** Отладочный режим «Стоп-кадр ×5»: по ОК снимаются 5 кадров подряд без живого цикла. */
+        fun isFreezeDebugEnabled(context: Context): Boolean {
+            return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(KEY_FREEZE_DEBUG, false)
         }
     }
 
@@ -41,6 +48,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnBattery: Button
     private lateinit var btnTestScan: Button
     private lateinit var btnDiagLog: Button
+    private lateinit var btnFreezeDebug: Button
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -130,6 +138,19 @@ class MainActivity : AppCompatActivity() {
             announce(msg)
         }
 
+        btnFreezeDebug = createAccessibleButton {
+            val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val newState = !prefs.getBoolean(KEY_FREEZE_DEBUG, false)
+            prefs.edit().putBoolean(KEY_FREEZE_DEBUG, newState).apply()
+            refreshStatuses()
+            val msg = if (newState) {
+                "Режим стоп-кадров включён: по ОК снимаются 5 кадров и пишутся в Download"
+            } else {
+                "Режим стоп-кадров выключен"
+            }
+            announce(msg)
+        }
+
         layout.addView(infoText)
         layout.addView(btnCamera)
         layout.addView(btnOverlay)
@@ -138,6 +159,7 @@ class MainActivity : AppCompatActivity() {
         layout.addView(btnTestScan)
         layout.addView(divider)
         layout.addView(btnDiagLog)
+        layout.addView(btnFreezeDebug)
 
         scroll.addView(layout)
         setContentView(scroll)
@@ -204,6 +226,25 @@ class MainActivity : AppCompatActivity() {
         }
         btnDiagLog.background = bgDrawable
         btnDiagLog.setTextColor(if (diagEnabled) Color.WHITE else Color.BLACK)
+
+        val freezeEnabled = isFreezeDebugEnabled(this)
+        val freezeLabel = if (freezeEnabled) {
+            "Стоп-кадры ×5 (отладка): Включены"
+        } else {
+            "Стоп-кадры ×5 (отладка): Выключены"
+        }
+        btnFreezeDebug.text = freezeLabel
+        btnFreezeDebug.contentDescription = freezeLabel
+        val freezeBg = GradientDrawable().apply {
+            cornerRadius = 14f
+            if (freezeEnabled) {
+                setColor(Color.parseColor("#2E7D32"))
+            } else {
+                setColor(Color.parseColor("#F9A825"))
+            }
+        }
+        btnFreezeDebug.background = freezeBg
+        btnFreezeDebug.setTextColor(if (freezeEnabled) Color.WHITE else Color.BLACK)
     }
 
     private fun setButtonState(button: Button, title: String, enabled: Boolean) {

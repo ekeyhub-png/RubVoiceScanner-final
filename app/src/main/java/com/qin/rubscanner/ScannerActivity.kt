@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.media.AudioManager
 import android.media.ToneGenerator
@@ -35,7 +36,10 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
+import org.opencv.android.Utils
 import java.io.File
+import java.io.FileOutputStream
+import java.nio.ByteBuffer
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -57,6 +61,11 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         private const val CYCLE_TIMEOUT_MS = 5000L
         private const val DIAG_THROTTLE_MS = 500L
 
+        // Отладочный режим «Стоп-кадр ×5»: по ОК снимаются N кадров подряд после одного наведения AF.
+        private const val FREEZE_BURST_COUNT = 5
+        private const val FREEZE_WARMUP_MS = 700L
+        private const val FREEZE_FRAME_INTERVAL_MS = 250L
+
         // Ступень верификации: при уверенности CNN ниже 97% подключаются форма, цвет и фрагменты.
         private const val VERIFY_THRESHOLD = 0.97f
         private const val VERIFY_THROTTLE_MS = 250L
@@ -72,7 +81,7 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private lateinit var cameraExecutor: ExecutorService
     private lateinit var classifier: MoneyClassifier
     private lateinit var frameSampler: FrameSampler
-    private lateinit var shapeDetector: ShapeDetector
+    private lateinit var contourSegmenter: ContourSegmenter
     private lateinit var noteVerifier: NoteVerifier
     private lateinit var overlayView: ShapeOverlayView
     private var diagEnabled = false
@@ -105,11 +114,29 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private var lastVerifyLabel: String? = null
     private var lastVerifyOutcome: VerifyOutcome? = null
 
+    // Отладочный режим стоп-кадров (см. MainActivity.KEY_FREEZE_DEBUG)
+    private var freezeEnabled = false
+    @Volatile
+    private var freezeRequested = false
+    private var freezeWarmupUntil = 0L
+    private var freezeLastCaptureAt = 0L
+    private val freezeFrames = ArrayList<FrozenFrame>()
+
+    private class FrozenFrame(
+        val tsMillis: Long,
+        val width: Int,
+        val height: Int,
+        val rowStride: Int,
+        val pixelStride: Int,
+        val rotation: Int,
+        val bytes: ByteArray
+    )
+
     private val commandReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
                 ACTION_STOP_SCANNER -> closeScannerWithAnnouncement()
-                ACTION_TRIGGER_SCAN -> startNewScanCycle(withBeep = true)
+                ACTION_TRIGGER_SCAN -> if (freezeEnabled) startFreezeBurst() else startNewScanCycle(withBeep = true)
             }
         }
     }
@@ -118,11 +145,12 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         super.onCreate(savedInstanceState)
         title = "Сканер купюр"
         diagEnabled = MainActivity.isDiagLoggingEnabled(this)
+        freezeEnabled = MainActivity.isFreezeDebugEnabled(this)
 
         val root = FrameLayout(this).apply { importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES }
         previewView = PreviewView(this).apply { importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO }
         overlayView = ShapeOverlayView(this).apply {
-            visibility = if (diagEnabled) View.VISIBLE else View.GONE
+            visibility = if (diagEnabled || freezeEnabled) View.VISIBLE else View.GONE
         }
         statusText = TextView(this).apply {
             setTextColor(Color.YELLOW)
@@ -157,7 +185,7 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         cameraExecutor = Executors.newSingleThreadExecutor()
         classifier = MoneyClassifier(this)
         frameSampler = FrameSampler(classifier.inputSize)
-        shapeDetector = ShapeDetector()
+        contourSegmenter = ContourSegmenter(this)
         noteVerifier = NoteVerifier(this)
         if (classifier.isReady()) rgbInput = FloatArray(classifier.inputElements)
         tts = TextToSpeech(this, this)
@@ -168,7 +196,7 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
         // Эталоны ЦБ и ORB-дескрипторы грузятся в фоне, пока пользователь ещё не начал скан.
         // Инициализация OpenCV должна пройти до ORB.create() внутри load().
-        if (shapeDetector.isAvailable) {
+        if (contourSegmenter.isAvailable) {
             cameraExecutor.execute { noteVerifier.load() }
         }
 
@@ -215,7 +243,7 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun initDiagCsv() {
-        if (!MainActivity.isDiagLoggingEnabled(this)) return
+        if (!diagEnabled && !freezeEnabled) return
         try {
             val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
             if (!dir.exists()) dir.mkdirs()
@@ -299,7 +327,7 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 && !isClosing) {
             val isCenter = code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER || code == KeyEvent.KEYCODE_NUMPAD_ENTER
             if (isCenter) {
-                startNewScanCycle(withBeep = true)
+                if (freezeEnabled) startFreezeBurst() else startNewScanCycle(withBeep = true)
             } else {
                 KeyAccessibilityService.instance?.notifyScannerClosed()
                 closeScannerWithAnnouncement()
@@ -307,6 +335,232 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             return true
         }
         return super.dispatchKeyEvent(event)
+    }
+
+    // ------------------- Отладка: стоп-кадры ×5 -------------------
+
+    private fun startFreezeBurst() {
+        if (isClosing || freezeRequested) return
+        cycleNumber++
+        smoothedScores = null
+        freezeFrames.clear()
+        freezeRequested = true
+        isScanningCycleActive = false
+        freezeLastCaptureAt = 0L
+        freezeWarmupUntil = SystemClock.elapsedRealtime() + FREEZE_WARMUP_MS
+        runOnUiThread { overlayView.clear() }
+        ensureTorchEnabled()
+        triggerFocusLocked()
+        playBeep()
+        updateStatusForTalkBack(
+            "Стоп-кадр: держите купюру, съёмка $FREEZE_BURST_COUNT кадров",
+            "Стоп-кадр. Держите купюру",
+            forceAnnounce = true
+        )
+    }
+
+    /** Один триггер AF+AE без автозавершения: фокус держится до следующего нажатия ОК. */
+    private fun triggerFocusLocked() {
+        val control = camera?.cameraControl ?: return
+        try {
+            val point = SurfaceOrientedMeteringPointFactory(1.0f, 1.0f).createPoint(0.5f, 0.5f)
+            val action = FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE)
+                .disableAutoCancel()
+                .build()
+            control.startFocusAndMetering(action)
+        } catch (_: Exception) {}
+    }
+
+    private fun processFreezeFrame(imageProxy: ImageProxy) {
+        if (!freezeRequested) return
+        val now = SystemClock.elapsedRealtime()
+        if (now < freezeWarmupUntil) return
+        if (now - freezeLastCaptureAt < FREEZE_FRAME_INTERVAL_MS) return
+        try {
+            if (imageProxy.planes.isEmpty()) return
+            val plane = imageProxy.planes[0]
+            val w = imageProxy.width
+            val h = imageProxy.height
+            val rowStride = plane.rowStride
+            val pixelStride = plane.pixelStride
+            val required = (h - 1) * rowStride + w * pixelStride
+            if (w <= 0 || h <= 0 || required <= 0 || plane.buffer.capacity() < required) return
+            val dup = plane.buffer.duplicate()
+            dup.rewind()
+            val bytes = ByteArray(required)
+            dup.get(bytes, 0, required)
+            freezeLastCaptureAt = now
+            freezeFrames.add(
+                FrozenFrame(
+                    tsMillis = System.currentTimeMillis(),
+                    width = w,
+                    height = h,
+                    rowStride = rowStride,
+                    pixelStride = pixelStride,
+                    rotation = imageProxy.imageInfo.rotationDegrees,
+                    bytes = bytes
+                )
+            )
+            if (freezeFrames.size >= FREEZE_BURST_COUNT) {
+                freezeRequested = false
+                val frames = ArrayList(freezeFrames)
+                freezeFrames.clear()
+                analyzeFrozenFrames(frames)
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun analyzeFrozenFrames(frames: List<FrozenFrame>) {
+        if (diagCsvFile == null) initDiagCsv()
+        val csv = diagCsvFile
+        val framesDir = File(
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+            "banknote_frames"
+        )
+        try { if (!framesDir.exists()) framesDir.mkdirs() } catch (_: Exception) {}
+        val tsFmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
+        val fileFmt = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US)
+        val inputSize = classifier.inputSize
+        val captionParts = ArrayList<String>()
+        var savedCount = 0
+        var fullCount = 0
+        var validCount = 0
+        var bestShape: ShapeResult? = null
+        var bestRank = -1
+
+        for ((idx, frame) in frames.withIndex()) {
+            val i = idx + 1
+            runOnUiThread {
+                if (!isClosing) statusText.text = "Стоп-кадр: обработка $i/${frames.size}"
+            }
+            val buf = ByteBuffer.wrap(frame.bytes)
+            // CNN
+            var pred: ClassificationResult? = null
+            val rgb = if (classifier.isReady()) FloatArray(classifier.inputElements) else null
+            var prepareMs = 0L
+            if (rgb != null) {
+                val pStart = SystemClock.elapsedRealtime()
+                frameSampler.sample(
+                    buffer = buf,
+                    width = frame.width,
+                    height = frame.height,
+                    rowStride = frame.rowStride,
+                    pixelStride = frame.pixelStride,
+                    rotationDegrees = frame.rotation,
+                    out = rgb
+                )
+                prepareMs = SystemClock.elapsedRealtime() - pStart
+                pred = classifier.classifyRgb(rgb)
+            }
+            val top3 = pred?.top3 ?: emptyList()
+            val t1 = top3.getOrNull(0)
+            val t2 = top3.getOrNull(1)
+            val t3 = top3.getOrNull(2)
+            val margin = if (t1 != null) t1.confidence - (t2?.confidence ?: 0f) else 0f
+            val brightness = if (rgb != null) computeBrightness(rgb, inputSize) else 0f
+            val sharpness = if (rgb != null) computeSharpness(rgb, inputSize) else 0f
+
+            // Форма
+            val shape = try {
+                contourSegmenter.detect(buf, frame.width, frame.height, frame.rowStride, frame.pixelStride, frame.rotation)
+            } catch (_: Throwable) {
+                ShapeResult(ShapeStatus.NONE)
+            }
+            if (shape.valid) validCount++
+            if (shape.status == ShapeStatus.FULL) fullCount++
+            val rank = when (shape.status) {
+                ShapeStatus.FULL -> 4
+                ShapeStatus.PARTIAL -> 3
+                ShapeStatus.NONE -> 2
+                ShapeStatus.UNAVAILABLE -> 0
+            }
+            if (rank >= bestRank) { bestRank = rank; bestShape = shape }
+
+            // Верификация
+            var vo: VerifyOutcome? = null
+            if (shape.valid && noteVerifier.ready) {
+                try {
+                    vo = noteVerifier.verifyFrame(buf, frame.width, frame.height, frame.rowStride, frame.pixelStride, frame.rotation, shape)
+                } catch (_: Throwable) {
+                    vo = null
+                }
+            }
+            val verifyBest = vo?.bestLabel
+            val verifyLabel = verifyBest ?: "-"
+            val verifyInl = vo?.bestInliers ?: 0
+            val verifyColor = if (vo != null && verifyBest != null) vo.color(verifyBest) else 0f
+            val verifyMs = vo?.elapsedMs ?: 0L
+
+            // JPEG для офлайн-разбора
+            try {
+                val mat = FrameMats.orientedRgba(buf, frame.width, frame.height, frame.rowStride, frame.pixelStride, frame.rotation)
+                if (mat != null) {
+                    try {
+                        val bmp = Bitmap.createBitmap(mat.cols(), mat.rows(), Bitmap.Config.ARGB_8888)
+                        Utils.matToBitmap(mat, bmp)
+                        val name = "f_${fileFmt.format(Date(frame.tsMillis))}_$i.jpg"
+                        val outFile = File(framesDir, name)
+                        FileOutputStream(outFile).use { fos -> bmp.compress(Bitmap.CompressFormat.JPEG, 95, fos) }
+                        bmp.recycle()
+                        savedCount++
+                    } finally {
+                        mat.release()
+                    }
+                }
+            } catch (t: Throwable) {
+                android.util.Log.w("RubScanner", "FREEZE jpeg save failed: ${t.javaClass.simpleName}: ${t.message}")
+            }
+
+            // Строка в тот же diag CSV (decision=FREEZE, не участвует в живых решающих циклах)
+            if (csv != null) {
+                val line = buildString {
+                    append(tsFmt.format(Date(frame.tsMillis))).append(',')
+                    append(cycleNumber).append(',')
+                    append(t1?.label ?: "-").append(',')
+                    append("%.4f".format(Locale.US, t1?.confidence ?: 0f)).append(',')
+                    append(t2?.label ?: "-").append(',')
+                    append("%.4f".format(Locale.US, t2?.confidence ?: 0f)).append(',')
+                    append(t3?.label ?: "-").append(',')
+                    append("%.4f".format(Locale.US, t3?.confidence ?: 0f)).append(',')
+                    append("f$i/${frames.size}").append(',')
+                    append("FREEZE").append(',')
+                    append(pred?.inferenceMs ?: 0).append(',')
+                    append(t1?.label ?: "-").append(',')
+                    append("%.4f".format(Locale.US, t1?.confidence ?: 0f)).append(',')
+                    append("%.4f".format(Locale.US, margin)).append(',')
+                    append("freeze").append(',')
+                    append("-").append(',')
+                    append("0.0000").append(',')
+                    append(prepareMs).append(',')
+                    append("%.1f".format(Locale.US, brightness)).append(',')
+                    append("%.1f".format(Locale.US, sharpness)).append(',')
+                    append(shape.status.name).append(',')
+                    append(shape.elapsedMs).append(',')
+                    append(verifyLabel).append(',')
+                    append(verifyInl).append(',')
+                    append("%.3f".format(Locale.US, verifyColor)).append(',')
+                    append(verifyMs).append(',')
+                    append("-").append(',')
+                    append("0.0000").append(',')
+                    append("freeze_$i")
+                    append('\n')
+                }
+                try { csv.appendText(line) } catch (_: Exception) {}
+            }
+            captionParts.add("$i:${shape.status.name}")
+        }
+
+        val finalShape = bestShape ?: ShapeResult(ShapeStatus.NONE)
+        android.util.Log.i("RubScanner", "FREEZE done shapeOk=$validCount full=$fullCount saved=$savedCount csv=${csv != null}")
+        val caption = "СТОП-КАДР  $validCount/${frames.size} с формой  |  ${captionParts.joinToString(" ")}"
+        val summary = "Стоп-кадр: форма на $validCount из ${frames.size} кадров, FULL $fullCount; сохранено файлов: $savedCount (Download/banknote_frames)"
+        runOnUiThread {
+            if (!isClosing) {
+                overlayView.update(finalShape, caption)
+                updateStatusForTalkBack(summary, summary, forceAnnounce = true)
+            }
+        }
     }
 
     private fun startCamera() {
@@ -360,7 +614,12 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private fun processFrame(imageProxy: ImageProxy) {
         try {
-            if (isClosing || !isScanningCycleActive) return
+            if (isClosing) return
+            if (freezeEnabled) {
+                processFreezeFrame(imageProxy)
+                return
+            }
+            if (!isScanningCycleActive) return
             val now = System.currentTimeMillis()
             val frameStartElapsed = SystemClock.elapsedRealtime()
             val frameInfo = sysLogger?.beginFrame(frameStartElapsed)
@@ -397,14 +656,14 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             val confidence = top1.confidence
             val margin = confidence - (top2?.confidence ?: 0f)
             val isNominal = SpeechText.nominalWords(cleanLabel) != null
-            val shapeBypass = !shapeDetector.isAvailable
+            val shapeBypass = !contourSegmenter.isAvailable
 
             // 1. Форма купюры: в обычном режиме — только когда нейросеть предложила номинал;
             // при включённом логе — на каждом кадре, чтобы оверлей показывал калибровку.
             var shape = ShapeResult(if (shapeBypass) ShapeStatus.UNAVAILABLE else ShapeStatus.NONE)
             var shapeMs = 0L
             if (!shapeBypass && (diagEnabled || (isNominal && confidence >= POSSIBLE_THRESHOLD))) {
-                shape = shapeDetector.detect(
+                shape = contourSegmenter.detect(
                     plane.buffer, imageProxy.width, imageProxy.height,
                     plane.rowStride, plane.pixelStride, rotation
                 )
@@ -520,8 +779,7 @@ class ScannerActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             if (decision != "SPEAK" && (now - cycleStartTime > CYCLE_TIMEOUT_MS)) {
                 decision = if (bestCandidateLabel != null) "UNSURE" else "TIMEOUT"
             }
-            val tooClose = shape.status == ShapeStatus.ONE_CORNER ||
-                (shape.status == ShapeStatus.NONE && isNominal && confidence >= POSSIBLE_THRESHOLD)
+            val tooClose = shape.status == ShapeStatus.NONE && isNominal && confidence >= POSSIBLE_THRESHOLD
 
             if (diagEnabled) {
                 val caption = buildString {
